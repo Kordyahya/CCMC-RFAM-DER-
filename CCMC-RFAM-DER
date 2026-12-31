@@ -1,0 +1,2363 @@
+# ============================================================================
+# CCMC-RFAM-DER : Reliability- and Forgetting-Aware Predictive Memory
+# Single-cell Kaggle implementation based on the DER pathway in Coreset-CL.
+#
+# WHAT THIS TRAINS:
+#   One our method : DER + class-balanced uncertainty coreset + CCMC + reliability-gated FAM memory.
+#   It does NOT train Random/Herding/Uncertainty/Forgetting/GraphCut baselines,
+#   and does NOT train FOSTER, MEMO, iCaRL, ER, LwF, or CODA-Prompt.
+#
+# PAPER REFERENCES:
+#   Published DER reference numbers are hardcoded from Tables 1-3 of:
+#   Gok Yildirim et al., "Coresets are more than replay", 2026.
+#   They are reference-only values, not rerun baselines.
+#
+# DATASETS:
+#   Split-CIFAR10, Split-CIFAR100, Split-ImageNet100.
+#   CIFAR datasets download with torchvision. ImageNet100 must be mounted as
+#   ImageFolder-style train/<class> and val-or-test/<class> directories.
+#
+# RECOMMENDED FIRST RUN:
+#   RUN_PROFILE = "pilot" runs CIFAR10, 10% coreset, seed 42 (one seed only).
+#   RUN_PROFILE = "paper" runs all configured datasets, five fractions and seeds 42/43/44.
+
+# ============================================================================
+
+import os, sys, json, time, math, random, shutil, warnings, gc, hashlib
+from pathlib import Path
+from collections import defaultdict
+
+# ------------------------------- CONFIG -------------------------------------
+RUN_PROFILE = "paper"          # "pilot" or "paper"
+DATASETS_TO_RUN = ["cifar100","cifar100", "imagenet100"]
+PAPER_FRACTIONS = [0.10, 0.20 , 0.50, 0.80, 0.90]
+PAPER_SEEDS = [42, 43, 44]      # Three independent seeds; same order shared by fractions.
+PILOT_FRACTIONS = [0.10]
+PILOT_SEEDS = [42]
+
+TOTAL_EPOCHS_PER_TASK = 100    # 10 selection warm-up + 90 DER learning epochs.
+WARMUP_EPOCHS = 10
+LEARNING_EPOCHS = TOTAL_EPOCHS_PER_TASK - WARMUP_EPOCHS
+BATCH_SIZE = 128
+NUM_WORKERS = 0              # Kaggle-safe: avoid worker-process RAM duplication
+USE_DATA_PARALLEL = False      # Safer on Kaggle; one GPU avoids DataParallel replication overhead.
+USE_AMP = False                # Keep False for closest numerical comparability.
+
+# CCMC adds no trainable parameters; FAM adds only replay-time losses and stored targets.
+CCMC_ENABLED = True
+CCMC_REPLACEMENT_RATIO = 0.05  # At most 5% of each class quota is eligible for swaps.
+CCMC_MAX_SWAPS_PER_CLASS = 20
+CCMC_FEATURE_DIMS = 256         # Fixed random subset of feature coordinates for efficient moments.
+CCMC_CANDIDATE_POOL = 64
+CCMC_REMOVE_POOL = 48
+CCMC_VARIANCE_WEIGHT = 0.5
+CCMC_ENTROPY_PENALTY = 0.002    # Small protection against replacing much more-uncertain examples.
+
+#  RFAM module: Reliability- and Forgetting-Aware Predictive Memory.
+
+FAM_ENABLED = True
+FAM_KD_WEIGHT = 0.50
+FAM_MARGIN_WEIGHT = 0.10
+FAM_TEMPERATURE = 2.0
+FAM_DIVERGENCE = "js"       
+FAM_RAMP_EPOCHS = 5
+FAM_RISK_REFRESH_EVERY = 10
+FAM_RISK_DIVERGENCE_WEIGHT = 0.65
+FAM_RISK_MARGIN_WEIGHT = 0.25
+FAM_RISK_ERROR_WEIGHT = 0.10
+FAM_PRIORITY_POWER = 1.50
+FAM_PRIORITY_FLOOR = 0.25
+FAM_MAX_RISK = 5.0
+FAM_REPLAY_UNIFORM_RATIO = 0.50  # Half of each class replay quota remains uniform anchors.
+FAM_REPLAY_RISK_RATIO = 1.0 - FAM_REPLAY_UNIFORM_RATIO
+FAM_REPLAY_POLICY = "class_balanced_hybrid_uniform_risk"
+FAM_RELIABILITY_GATE = True    # KD + margin only if stored teacher argmax was correct.
+
+BASE_SELECTOR = "uncertainty_entropy"  # Reproduces the paper's uncertainty selector family.
+FRACTION_BALANCED_BY_CLASS = True       # Class-wise quotas, avoiding the repo's CIFAR10-only *2 assumption.
+
+
+MEMORY_SOURCE_IS_SELECTED_CORESET = False
+MEMORY_PER_CLASS = {"cifar10": 50, "cifar100": 20, "imagenet100": 20}
+
+# ImageNet100: set this path if auto-discovery does not find your mounted data.
+# Expected: IMAGENET100_ROOT/train/<class_name>/* and val-or-test/<class_name>/*
+IMAGENET100_ROOT = ""  # e.g. "/kaggle/input/imagenet100"
+
+OUTPUT_DIR = "/kaggle/working/CCMC_RFAM_DER_v4_1_results"
+DATA_DIR = "/kaggle/working/CCMC_RFAM_DER_v4_1_data"
+RESUME_FROM_TASK_CHECKPOINTS = True
+SAVE_TASK_CHECKPOINTS = True
+KEEP_COMPLETED_MODEL_CHECKPOINTS = False  # JSON/diagnostics are retained; remove bulky final weights by default.
+CHECKPOINT_EVERY = 10         # Resume at most 9 epochs before the last atomic checkpoint
+CODE_VERSION = "CCMC_RFAM_DER_v4_1_class_balanced_reliable_memory_resume"
+RUN_TSNE = True
+TSNE_MAX_PER_CLASS = 20
+PLOT_DPI = 180
+LOG_MEMORY_EVERY = 10          # Report host/GPU memory every N learning epochs.
+CPU_THREADS = 4
+
+# If True, keep the standard PyTorch CIFAR downloads in DATA_DIR.
+DOWNLOAD_CIFAR = True
+
+# ----------------------------- IMPORTS --------------------------------------
+try:
+    import numpy as np
+    import pandas as pd
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    from PIL import Image
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torch.utils.data import Dataset, DataLoader, Subset, ConcatDataset
+    from torchvision import datasets, transforms, models
+    from tqdm.auto import tqdm
+except Exception as e:
+    raise RuntimeError(
+        "Kaggle environment needs torch, torchvision, numpy, pandas, matplotlib, "
+        "seaborn, Pillow and tqdm. Enable Internet for CIFAR download if needed."
+    ) from e
+
+try:
+    from sklearn.manifold import TSNE
+    from sklearn.decomposition import PCA
+    SKLEARN_OK = True
+except Exception:
+    SKLEARN_OK = False
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(DATA_DIR, exist_ok=True)
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+N_GPUS = torch.cuda.device_count() if torch.cuda.is_available() else 0
+PIN_MEMORY = DEVICE.type == "cuda"
+try:
+    torch.set_num_threads(max(1, min(CPU_THREADS, os.cpu_count() or 1)))
+except Exception:
+    pass
+try:
+    from PIL import ImageFile
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+except Exception:
+    pass
+
+
+def memory_snapshot():
+    """Best-effort host/GPU memory telemetry; never makes training depend on psutil."""
+    info = {}
+    try:
+        import psutil
+        proc = psutil.Process(os.getpid())
+        info["host_rss_gb"] = round(proc.memory_info().rss / (1024**3), 3)
+        info["host_available_gb"] = round(psutil.virtual_memory().available / (1024**3), 3)
+    except Exception:
+        pass
+    if torch.cuda.is_available():
+        try:
+            info["gpu_allocated_gb"] = round(torch.cuda.memory_allocated() / (1024**3), 3)
+            info["gpu_reserved_gb"] = round(torch.cuda.memory_reserved() / (1024**3), 3)
+            info["gpu_free_gb"] = round(torch.cuda.mem_get_info()[0] / (1024**3), 3)
+        except Exception:
+            pass
+    return info
+
+# ----------------------- PAPER-REPORTED DER REFERENCES ----------------------
+# Each entry is (mean accuracy %, reported standard deviation %).
+FRACTIONS = [0.10, 0.20, 0.50, 0.80, 0.90]
+PAPER_DER_REFERENCE = {
+    "cifar10": {
+        "full": (56.91, 1.30),
+        "Random": [(51.79,4.60),(54.28,3.80),(55.68,0.30),(57.27,2.90),(55.61,2.50)],
+        "Herding": [(41.65,2.20),(52.35,2.50),(59.79,1.80),(63.96,1.10),(62.93,1.20)],
+        "Uncertainty": [(56.02,1.70),(59.48,1.70),(57.97,0.80),(62.01,3.10),(59.36,1.50)],
+        "Forgetting": [(55.68,2.10),(60.97,1.00),(60.82,0.30),(63.46,3.90),(61.36,0.40)],
+        "GraphCut": [(62.06,1.90),(64.74,0.50),(63.03,2.00),(61.17,1.90),(62.95,1.50)],
+    },
+    "cifar100": {
+        "full": (53.81, 1.00),
+        "Random": [(26.23,0.60),(36.35,2.80),(47.32,2.60),(53.11,1.60),(54.07,0.10)],
+        "Herding": [(17.99,7.50),(24.79,6.00),(41.11,2.70),(52.48,0.40),(53.92,0.80)],
+        "Uncertainty": [(27.54,4.60),(38.29,3.00),(49.41,1.20),(55.71,1.90),(54.55,0.40)],
+        "Forgetting": [(30.32,4.90),(41.25,1.80),(49.20,2.20),(54.10,0.30),(53.68,0.10)],
+        "GraphCut": [(29.61,5.70),(39.71,3.40),(50.35,1.00),(53.08,0.70),(54.89,0.70)],
+    },
+    "imagenet100": {
+        "full": (55.03, 1.20),
+        "Random": [(19.89,2.30),(32.70,1.50),(42.45,0.60),(52.61,1.80),(53.12,1.00)],
+        "Herding": [(18.30,1.20),(29.83,0.60),(44.77,0.80),(53.59,0.30),(55.52,0.10)],
+        "Uncertainty": [(27.08,0.50),(36.92,0.90),(49.84,0.40),(55.10,0.20),(56.46,0.60)],
+        "Forgetting": [(32.69,2.10),(40.21,1.30),(50.27,0.90),(55.15,0.70),(55.60,0.80)],
+        "GraphCut": [(32.91,0.70),(38.90,0.80),(50.12,0.80),(54.71,0.30),(55.81,0.10)],
+    },
+}
+
+# Supplementary reference values for warm-up ablation (paper Table 5, DER rows).
+PAPER_WARMUP_REFERENCE = {
+    "cifar10": {
+        "Herding": [64.41,64.88,65.13,64.89,65.00],
+        "Uncertainty": [64.29,65.25,65.18,65.20,64.90],
+        "Forgetting": [65.66,66.34,67.37,67.21,66.99],
+        "GraphCut": [57.78,58.23,59.27,59.15,59.14],
+    },
+    "cifar100": {
+        "Herding": [50.73,51.96,52.16,51.35,51.98],
+        "Uncertainty": [51.87,53.98,54.34,54.05,54.02],
+        "Forgetting": [52.98,53.50,54.40,54.26,54.03],
+        "GraphCut": [51.91,52.96,53.16,53.68,53.04],
+    }
+}
+PAPER_WARMUP_FRACTIONS = [0.01,0.05,0.10,0.15,0.20]
+
+# Additional pretrained reference-only results; kept separate from scratch runs.
+PAPER_PRETRAINED_REFERENCE = {
+    "cifar100_vit_der": {
+        "full": (60.83,1.93),
+        "Random": [(61.51,.36),(61.88,1.00),(64.39,.78),(63.12,.02),(64.10,1.22)],
+        "Herding": [(68.25,1.44),(69.26,1.15),(70.07,.15),(68.58,1.03),(68.88,1.92)],
+        "Uncertainty": [(74.44,.37),(71.30,.42),(69.68,.16),(68.92,.37),(70.28,.18)],
+        "Forgetting": [(70.70,2.70),(73.10,.55),(69.92,1.23),(68.15,.63),(68.05,.09)],
+        "GraphCut": [(72.58,.27),(72.29,.03),(69.70,1.58),(68.88,1.47),(68.37,2.21)],
+    },
+    "cifar10_resnet18_imagenet_der": {
+        "full": (67.85,3.30),
+        "Random": [(40.18,5.28),(53.93,3.36),(61.35,2.37),(66.66,2.36),(67.07,2.51)],
+        "Herding": [(57.35,.45),(61.48,1.32),(65.84,2.66),(68.68,3.74),(71.36,1.48)],
+        "Uncertainty": [(61.23,.14),(63.38,.40),(67.63,1.37),(70.75,2.71),(70.92,2.08)],
+        "Forgetting": [(61.00,.23),(65.02,.66),(67.86,1.84),(71.72,2.08),(69.67,2.78)],
+        "GraphCut": [(62.00,2.03),(64.87,1.92),(68.39,.98),(71.72,1.65),(71.19,2.77)],
+    },
+    "cifar100_resnet18_imagenet_der": {
+        "full": (55.85,.38),
+        "Random": [(20.38,3.27),(30.82,.76),(44.96,.28),(53.41,1.96),(52.23,.84)],
+        "Herding": [(16.33,4.78),(22.13,8.92),(47.52,2.47),(55.51,.89),(56.74,1.09)],
+        "Uncertainty": [(30.03,.62),(40.53,.98),(52.21,.78),(56.94,.97),(57.22,.59)],
+        "Forgetting": [(30.08,4.11),(37.48,5.50),(51.88,.81),(56.18,1.53),(56.16,1.08)],
+        "GraphCut": [(28.20,1.64),(38.79,1.66),(50.94,1.59),(55.76,.68),(56.95,1.77)],
+    }
+}
+
+# ---------------------------- REPRODUCIBILITY -------------------------------
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    try:
+        torch.use_deterministic_algorithms(False)
+    except Exception:
+        pass
+
+def worker_seed(worker_id):
+    s = torch.initial_seed() % 2**32
+    np.random.seed(s)
+    random.seed(s)
+
+def make_loader(ds, shuffle=False, batch_size=BATCH_SIZE, seed=0, drop_last=False):
+    """Low-RAM loader: no persistent subprocesses; deterministic sampler per epoch."""
+    gen = torch.Generator()
+    gen.manual_seed(int(seed) % (2**32))
+    return DataLoader(
+        ds, batch_size=batch_size, shuffle=shuffle, num_workers=0,
+        pin_memory=PIN_MEMORY, persistent_workers=False,
+        generator=gen, drop_last=drop_last
+    )
+
+# ----------------------------- DATA PIPELINE --------------------------------
+class IndexedVisionDataset(Dataset):
+    """Returns (local_index, image_tensor, incremental_label), as PYCIL loaders do."""
+    def __init__(self, items, labels, transform, image_size=32):
+        self.items = items
+        self.labels = np.asarray(labels, dtype=np.int64)
+        self.transform = transform
+        self.image_size = image_size
+    def __len__(self):
+        return len(self.labels)
+    def __getitem__(self, index):
+        item = self.items[index]
+        if isinstance(item, (str, Path)):
+            with Image.open(str(item)) as im:
+                image = im.convert("RGB")
+        else:
+            arr = np.asarray(item)
+            if arr.dtype != np.uint8:
+                arr = arr.astype(np.uint8, copy=False)
+            if arr.ndim == 2:
+                image = Image.fromarray(arr).convert("RGB")
+            else:
+                image = Image.fromarray(arr).convert("RGB")
+        if self.transform is not None:
+            image = self.transform(image)
+        return int(index), image, int(self.labels[index])
+
+
+class FAMTrainingDataset(Dataset):
+    """Current coreset + rehearsal exemplars carrying historical predictive targets.
+
+    Index range [0, n_memory) addresses rehearsal items; the remaining indices
+    address the selected current-task coreset. Teacher distributions are padded
+    to the currently known class count on demand, so old memories retain the
+    exact class horizon at which their targets were recorded.
+    """
+    def __init__(self, memory_items, memory_labels, teacher_probs,
+                 teacher_known_counts, teacher_margins, teacher_correct,
+                 teacher_confidence, current_dataset, selected_indices,
+                 transform, image_size, current_num_classes):
+        self.memory_ds = IndexedVisionDataset(memory_items, memory_labels, transform, image_size)
+        self.current_ds = Subset(current_dataset, np.asarray(selected_indices, dtype=np.int64).tolist())
+        self.teacher_probs = teacher_probs
+        self.teacher_known_counts = np.asarray(teacher_known_counts, dtype=np.int64)
+        self.teacher_margins = np.asarray(teacher_margins, dtype=np.float32)
+        self.teacher_correct = np.asarray(teacher_correct, dtype=np.bool_)
+        self.teacher_confidence = np.asarray(teacher_confidence, dtype=np.float32)
+        self.current_num_classes = int(current_num_classes)
+        self.n_memory = len(self.memory_ds)
+        if not (len(self.teacher_probs) == len(self.teacher_known_counts) == len(self.teacher_margins)
+                == len(self.teacher_correct) == len(self.teacher_confidence) == self.n_memory):
+            raise ValueError("RFAM predictive/reliability metadata is not aligned with exemplar memory.")
+        for q, k in zip(self.teacher_probs, self.teacher_known_counts):
+            if len(q) != int(k) or int(k) > self.current_num_classes:
+                raise ValueError("Invalid FAM teacher distribution length / known-class count.")
+
+    def __len__(self):
+        return self.n_memory + len(self.current_ds)
+
+    def __getitem__(self, index):
+        if index < self.n_memory:
+            _, x, y = self.memory_ds[index]
+            k = int(self.teacher_known_counts[index])
+            q = torch.zeros(self.current_num_classes, dtype=torch.float32)
+            q[:k] = torch.as_tensor(np.asarray(self.teacher_probs[index], dtype=np.float32))
+            return (x, int(y), q, k, float(self.teacher_margins[index]),
+                    bool(self.teacher_correct[index]), float(self.teacher_confidence[index]), True)
+        _, x, y = self.current_ds[index - self.n_memory]
+        q = torch.zeros(self.current_num_classes, dtype=torch.float32)
+        return (x, int(y), q, 0, 0.0, False, 0.0, False)
+
+
+def cifar_transforms(dataset_name):
+    if dataset_name == "cifar10":
+        mean, std = (0.4914,0.4822,0.4465), (0.2023,0.1994,0.2010)
+    else:
+        mean, std = (0.5071,0.4867,0.4408), (0.2675,0.2565,0.2761)
+    train_tf = transforms.Compose([
+        transforms.RandomCrop(32, padding=4),
+        transforms.RandomHorizontalFlip(p=0.5),
+        transforms.ColorJitter(brightness=63/255),
+        transforms.ToTensor(),
+        transforms.Normalize(mean, std),
+    ])
+    eval_tf = transforms.Compose([transforms.ToTensor(), transforms.Normalize(mean,std)])
+    return train_tf, eval_tf
+
+def imagenet_transforms():
+    mean, std = (0.485,0.456,0.406), (0.229,0.224,0.225)
+    train_tf = transforms.Compose([
+        transforms.RandomResizedCrop(224), transforms.RandomHorizontalFlip(p=0.5),
+        transforms.ToTensor(), transforms.Normalize(mean,std)
+    ])
+    eval_tf = transforms.Compose([
+        transforms.Resize(256), transforms.CenterCrop(224),
+        transforms.ToTensor(), transforms.Normalize(mean,std)
+    ])
+    return train_tf, eval_tf
+
+def _imagenet_split_dirs(root):
+    """Return train/test directories for an ImageFolder-style ImageNet100 root."""
+    train_dir = root / "train"
+    candidates = [root / "val", root / "validation", root / "test"]
+    test_dir = next((p for p in candidates if p.is_dir()), None)
+    if train_dir.is_dir() and test_dir is not None:
+        return train_dir, test_dir
+    return None
+
+
+def discover_imagenet100_root():
+    if IMAGENET100_ROOT:
+        p = Path(IMAGENET100_ROOT)
+        if not p.exists():
+            raise FileNotFoundError(f"IMAGENET100_ROOT does not exist: {p}")
+        # Accept either the dataset root itself or a parent containing one child root.
+        if _imagenet_split_dirs(p) is not None:
+            return p
+        child_matches = [q for q in p.iterdir() if q.is_dir() and _imagenet_split_dirs(q) is not None]
+        if len(child_matches) == 1:
+            return child_matches[0]
+        raise FileNotFoundError(
+            f"Could not resolve ImageNet100 root under {p}. Expected train/<classes> and val/, validation/, or test/."
+        )
+
+    base = Path("/kaggle/input")
+    candidates = []
+    if base.exists():
+        scan = [base]
+        scan.extend(q for q in base.iterdir() if q.is_dir())
+        for parent in list(scan):
+            if _imagenet_split_dirs(parent) is not None:
+                tr = parent / "train"
+                n = sum(1 for q in tr.iterdir() if q.is_dir())
+                if n == 100:
+                    candidates.append(parent)
+            # Some Kaggle uploads add one extra directory layer.
+            try:
+                for child in parent.iterdir():
+                    if child.is_dir() and _imagenet_split_dirs(child) is not None:
+                        n = sum(1 for q in (child / "train").iterdir() if q.is_dir())
+                        if n == 100:
+                            candidates.append(child)
+            except PermissionError:
+                continue
+    # Deduplicate while preserving order.
+    candidates = list(dict.fromkeys(candidates))
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        raise RuntimeError(
+            "Multiple ImageNet100 roots found: " + ", ".join(map(str, candidates)) +
+            ". Set IMAGENET100_ROOT explicitly."
+        )
+    raise FileNotFoundError(
+        "Could not auto-detect ImageNet100. Mount an ImageFolder-style dataset with "
+        "train/<100 class folders> and val/, validation/, or test/<same folders>; "
+        "set IMAGENET100_ROOT if the directory is nested."
+    )
+
+def load_dataset_arrays(dataset_name):
+    if dataset_name in ("cifar10", "cifar100"):
+        cls = datasets.CIFAR10 if dataset_name == "cifar10" else datasets.CIFAR100
+        tr = cls(root=DATA_DIR, train=True, download=DOWNLOAD_CIFAR)
+        te = cls(root=DATA_DIR, train=False, download=DOWNLOAD_CIFAR)
+        train_items = tr.data
+        train_targets = np.asarray(tr.targets, dtype=np.int64)
+        test_items = te.data
+        test_targets = np.asarray(te.targets, dtype=np.int64)
+        class_names = list(tr.classes)
+        return train_items, train_targets, test_items, test_targets, class_names, 32
+    if dataset_name == "imagenet100":
+        root = discover_imagenet100_root()
+        train_dir = root / "train"
+        split_dirs = _imagenet_split_dirs(root)
+        if split_dirs is None:
+            raise FileNotFoundError(f"ImageNet100 root has no supported validation/test split: {root}")
+        train_dir, test_dir = split_dirs
+        tr = datasets.ImageFolder(str(train_dir))
+        te = datasets.ImageFolder(str(test_dir))
+        if len(tr.classes) != 100:
+            raise ValueError(f"ImageNet100 train split has {len(tr.classes)} classes, expected exactly 100.")
+        if tr.classes != te.classes:
+            raise ValueError("ImageNet100 train and validation/test class folder names or order differ.")
+        train_items = [p for p, _ in tr.samples]
+        train_targets = np.asarray([y for _, y in tr.samples], dtype=np.int64)
+        test_items = [p for p, _ in te.samples]
+        test_targets = np.asarray([y for _, y in te.samples], dtype=np.int64)
+        return train_items, train_targets, test_items, test_targets, list(tr.classes), 224
+    raise ValueError(f"Unknown dataset: {dataset_name}")
+
+# ---------------------------- DER BACKBONE ----------------------------------
+class RepoSimpleLinear(nn.Module):
+    """Exact linear-layer initialization used by Coreset-CL convs/linears.py."""
+    def __init__(self, in_features, out_features, bias=True):
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.weight = nn.Parameter(torch.empty(out_features, in_features))
+        if bias:
+            self.bias = nn.Parameter(torch.empty(out_features))
+        else:
+            self.register_parameter("bias", None)
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        nn.init.kaiming_uniform_(self.weight, nonlinearity="linear")
+        if self.bias is not None:
+            nn.init.constant_(self.bias, 0.0)
+
+    def forward(self, x):
+        return {"logits": F.linear(x, self.weight, self.bias)}
+
+
+class ResNet18Feature(nn.Module):
+    """ResNet18 feature path with the dataset-specific stem used by the repo."""
+    def __init__(self, image_size=32):
+        super().__init__()
+        try:
+            backbone = models.resnet18(weights=None)
+        except TypeError:
+            backbone = models.resnet18(pretrained=False)
+        if image_size == 32:
+            backbone.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+            # The repository's custom ResNet initializes convolution weights
+            # with Kaiming-normal fan_out; torchvision's new replacement layer
+            # would otherwise keep Conv2d's default Kaiming-uniform init.
+            nn.init.kaiming_normal_(backbone.conv1.weight, mode="fan_out", nonlinearity="relu")
+            backbone.maxpool = nn.Identity()
+        # The released convs/resnet.py uses the same BasicBlock stage geometry,
+        # adaptive average pooling, and a 512-dimensional output.
+        self.body = nn.Sequential(*list(backbone.children())[:-1])
+        self.out_dim = 512
+
+    def forward(self, x):
+        return torch.flatten(self.body(x), 1)
+
+
+class DERNet(nn.Module):
+    """Released Coreset-CL DER architecture: one copied ResNet18 branch per task."""
+    def __init__(self, image_size=32):
+        super().__init__()
+        self.image_size = image_size
+        self.convnets = nn.ModuleList()
+        self.fc = None
+        self.aux_fc = None
+        self.out_dim = 512
+        self.task_sizes = []
+
+    @property
+    def feature_dim(self):
+        return self.out_dim * len(self.convnets)
+
+    def add_task(self, nb_classes, task_size):
+        new_branch = ResNet18Feature(self.image_size)
+        if len(self.convnets) > 0:
+            new_branch.load_state_dict(self.convnets[-1].state_dict())
+            for p in self.convnets[-1].parameters():
+                p.requires_grad = False
+        self.convnets.append(new_branch)
+
+        new_fc = RepoSimpleLinear(self.feature_dim, nb_classes)
+        if self.fc is not None:
+            old_out = self.fc.out_features
+            old_in = self.fc.in_features
+            with torch.no_grad():
+                new_fc.weight[:old_out, :old_in].copy_(self.fc.weight)
+                new_fc.bias[:old_out].copy_(self.fc.bias)
+        self.fc = new_fc
+        self.aux_fc = RepoSimpleLinear(self.out_dim, task_size + 1)
+        self.task_sizes.append(int(task_size))
+        for branch in self.convnets[:-1]:
+            for p in branch.parameters():
+                p.requires_grad = False
+
+    def forward(self, x):
+        feats = [branch(x) for branch in self.convnets]
+        features = torch.cat(feats, dim=1)
+        logits = self.fc(features)["logits"]
+        aux_logits = self.aux_fc(features[:, -self.out_dim:])["logits"]
+        return {"logits": logits, "aux_logits": aux_logits, "features": features}
+
+    def weight_align(self, increment):
+        weights = self.fc.weight.data
+        new_norm = torch.norm(weights[-increment:, :], p=2, dim=1).mean()
+        old_norm = torch.norm(weights[:-increment, :], p=2, dim=1).mean()
+        gamma = old_norm / (new_norm + 1e-8)
+        self.fc.weight.data[-increment:, :] *= gamma
+        return float(gamma.detach().cpu())
+
+
+
+def unwrap(model):
+    return model.module if isinstance(model, nn.DataParallel) else model
+
+def make_parallel_model(net):
+    if USE_DATA_PARALLEL and DEVICE.type == "cuda" and torch.cuda.device_count() > 1:
+        return nn.DataParallel(net)
+    return net
+
+def set_der_training_mode(model):
+    raw = unwrap(model)
+    model.train()
+    raw.convnets[-1].train()
+    for branch in raw.convnets[:-1]:
+        branch.eval()
+    return raw
+
+# ------------------------------- TRAINING -----------------------------------
+def train_epoch_warmup(model, loader, optimizer, scaler=None):
+    """DER first-task learning epoch (old branches absent on task 1)."""
+    set_der_training_mode(model)
+    total_loss, n = 0.0, 0
+    for _, x, y in loader:
+        x = x.to(DEVICE, non_blocking=True)
+        y = y.to(DEVICE, non_blocking=True)
+        optimizer.zero_grad(set_to_none=True)
+        logits = model(x)["logits"]
+        loss = F.cross_entropy(logits, y)
+        loss.backward()
+        optimizer.step()
+        total_loss += float(loss.detach()) * len(y)
+        n += len(y)
+    return total_loss / max(1, n)
+
+
+def train_epoch_der(model, loader, optimizer, known_classes):
+    """Released DER objective: global classification CE + auxiliary CE."""
+    set_der_training_mode(model)
+    total_loss = total_cls = total_aux = 0.0
+    correct = n = 0
+    for _, x, y in loader:
+        x = x.to(DEVICE, non_blocking=True)
+        y = y.to(DEVICE, non_blocking=True).long()
+        optimizer.zero_grad(set_to_none=True)
+        out = model(x)
+        logits, aux_logits = out["logits"], out["aux_logits"]
+        loss_cls = F.cross_entropy(logits, y)
+        aux_targets = torch.where(y - int(known_classes) + 1 > 0,
+                                  y - int(known_classes) + 1, 0)
+        loss_aux = F.cross_entropy(aux_logits, aux_targets)
+        loss = loss_cls + loss_aux
+        loss.backward()
+        optimizer.step()
+        b = len(y)
+        total_loss += float(loss.detach()) * b
+        total_cls += float(loss_cls.detach()) * b
+        total_aux += float(loss_aux.detach()) * b
+        correct += int((logits.argmax(1) == y).sum().detach().cpu())
+        n += b
+    return {"loss": total_loss/max(1,n), "loss_cls": total_cls/max(1,n),
+            "loss_aux": total_aux/max(1,n), "train_acc": 100.0*correct/max(1,n)}
+
+
+def fam_predictive_divergence(student_logits, teacher_probs, temperature=None):
+    """Per-sample predictive divergence; JS is bounded and numerically robust."""
+    T = float(FAM_TEMPERATURE if temperature is None else temperature)
+    logp = F.log_softmax(student_logits / T, dim=1)
+    p = logp.exp()
+    q = teacher_probs / teacher_probs.sum(dim=1, keepdim=True).clamp_min(1e-8)
+    if FAM_DIVERGENCE.lower() == "kl":
+        q_log = torch.log(q.clamp_min(1e-8))
+        return (q * (q_log - logp)).sum(dim=1)
+    if FAM_DIVERGENCE.lower() != "js":
+        raise ValueError("FAM_DIVERGENCE must be 'js' or 'kl'.")
+    midpoint = 0.5 * (q + p)
+    log_midpoint = torch.log(midpoint.clamp_min(1e-8))
+    q_log = torch.log(q.clamp_min(1e-8))
+    q_term = torch.where(q > 0, q * (q_log - log_midpoint), torch.zeros_like(q))
+    p_term = p * (logp - log_midpoint)
+    return 0.5 * (q_term.sum(dim=1) + p_term.sum(dim=1))
+
+
+def train_epoch_der_fam(model, loader, optimizer, known_classes, epoch_strength=1.0):
+    """DER losses for all samples; predictive KD/margin only for reliable teachers."""
+    set_der_training_mode(model)
+    total_loss = total_cls = total_aux = total_kd = total_margin = 0.0
+    correct = n = memory_seen = reliable_seen = 0
+    teacher_conf_sum = 0.0
+    T = float(FAM_TEMPERATURE)
+    for x, y, teacher_q, teacher_known, teacher_margin, teacher_correct, teacher_confidence, is_memory in loader:
+        x = x.to(DEVICE, non_blocking=True)
+        y = y.to(DEVICE, non_blocking=True).long()
+        teacher_q = teacher_q.to(DEVICE, non_blocking=True)
+        teacher_known = teacher_known.to(DEVICE, non_blocking=True).long()
+        teacher_margin = teacher_margin.to(DEVICE, non_blocking=True).float()
+        teacher_correct = teacher_correct.to(DEVICE, non_blocking=True).bool()
+        teacher_confidence = teacher_confidence.to(DEVICE, non_blocking=True).float()
+        is_memory = is_memory.to(DEVICE, non_blocking=True).bool()
+
+        optimizer.zero_grad(set_to_none=True)
+        out = model(x)
+        logits, aux_logits = out["logits"], out["aux_logits"]
+        loss_cls = F.cross_entropy(logits, y)
+        aux_targets = torch.where(y - int(known_classes) + 1 > 0,
+                                  y - int(known_classes) + 1, 0)
+        loss_aux = F.cross_entropy(aux_logits, aux_targets)
+
+        loss_kd = logits.new_zeros(())
+        loss_margin = logits.new_zeros(())
+        n_mem = int(is_memory.sum().item())
+        reliable_mask = is_memory & teacher_correct if FAM_RELIABILITY_GATE else is_memory
+        n_reliable = int(reliable_mask.sum().item())
+        if FAM_ENABLED and n_reliable > 0:
+            # Ground-truth CE/DER remain active for every item. Only a teacher
+            # whose stored argmax agreed with the known label may add a target.
+            reliable_logits = logits[reliable_mask]
+            q = teacher_q[reliable_mask]
+            q = q / q.sum(dim=1, keepdim=True).clamp_min(1e-8)
+            divergence_per_sample = fam_predictive_divergence(reliable_logits, q, T)
+            kd_per_sample = divergence_per_sample * (T*T)
+            loss_kd = kd_per_sample.mean()
+
+            old_logits = reliable_logits / T
+            reliable_known = teacher_known[reliable_mask]
+            class_axis = torch.arange(old_logits.shape[1], device=DEVICE)[None, :]
+            known_mask = class_axis < reliable_known[:, None]
+            old_logits = old_logits.masked_fill(~known_mask, -1e4)
+            old_prob = torch.softmax(old_logits, dim=1)
+            y_reliable = y[reliable_mask]
+            p_true = old_prob.gather(1, y_reliable[:, None]).squeeze(1)
+            true_mask = F.one_hot(y_reliable, num_classes=old_prob.shape[1]).bool()
+            p_other = old_prob.masked_fill(true_mask, -1.0).max(dim=1).values
+            current_margin = p_true - p_other
+            loss_margin = F.relu(teacher_margin[reliable_mask] - current_margin).mean()
+
+        fam_strength = float(max(0.0, min(1.0, epoch_strength)))
+        loss = (loss_cls + loss_aux
+                + fam_strength * (FAM_KD_WEIGHT * loss_kd + FAM_MARGIN_WEIGHT * loss_margin))
+        loss.backward()
+        optimizer.step()
+
+        b = len(y)
+        total_loss += float(loss.detach()) * b
+        total_cls += float(loss_cls.detach()) * b
+        total_aux += float(loss_aux.detach()) * b
+        total_kd += float(loss_kd.detach()) * max(1, n_reliable)
+        total_margin += float(loss_margin.detach()) * max(1, n_reliable)
+        correct += int((logits.argmax(1) == y).sum().detach().cpu())
+        memory_seen += n_mem
+        reliable_seen += n_reliable
+        if n_mem:
+            teacher_conf_sum += float(teacher_confidence[is_memory].sum().detach().cpu())
+        n += b
+
+    return {
+        "loss": total_loss/max(1,n), "loss_cls": total_cls/max(1,n),
+        "loss_aux": total_aux/max(1,n),
+        "loss_fam_kd": total_kd/max(1,reliable_seen),
+        "loss_fam_margin": total_margin/max(1,reliable_seen),
+        "fam_memory_fraction": memory_seen/max(1,n),
+        "fam_kd_active_fraction": reliable_seen/max(1,memory_seen),
+        "fam_teacher_correct_replay_rate": reliable_seen/max(1,memory_seen),
+        "fam_teacher_confidence_replay_mean": teacher_conf_sum/max(1,memory_seen),
+        "train_acc": 100.0*correct/max(1,n),
+    }
+
+
+@torch.no_grad()
+def compute_fam_risk(model, memory_eval_ds, teacher_probs, teacher_known_counts,
+                     teacher_margins, teacher_correct, teacher_confidence,
+                     memory_labels, current_num_classes, batch_size=128):
+    """Risk scoring with teacher-drift terms restricted to reliable teacher targets."""
+    n = len(memory_eval_ds)
+    if n == 0:
+        return np.empty(0, dtype=np.float32), {"mean": 0.0, "p90": 0.0, "max": 0.0, "per_class": {}}
+    aligned = (len(teacher_probs) == len(teacher_known_counts) == len(teacher_margins)
+               == len(teacher_correct) == len(teacher_confidence) == len(memory_labels) == n)
+    if not aligned:
+        raise ValueError("RFAM metadata length does not match memory length.")
+
+    q_pad = np.zeros((n, int(current_num_classes)), dtype=np.float32)
+    for i, (q, k) in enumerate(zip(teacher_probs, teacher_known_counts)):
+        k = int(k)
+        qv = np.asarray(q, dtype=np.float32)
+        if len(qv) != k or k > current_num_classes:
+            raise ValueError(f"Invalid RFAM target at memory index {i}.")
+        qv = qv / max(float(qv.sum()), 1e-8)
+        q_pad[i, :k] = qv
+
+    q_cpu = torch.from_numpy(q_pad)
+    known_cpu = torch.as_tensor(np.asarray(teacher_known_counts, dtype=np.int64))
+    margin_cpu = torch.as_tensor(np.asarray(teacher_margins, dtype=np.float32))
+    reliable_cpu = torch.as_tensor(np.asarray(teacher_correct, dtype=np.bool_))
+    labels_np = np.asarray(memory_labels, dtype=np.int64)
+    risk = np.empty(n, dtype=np.float32)
+    current_error_all = np.empty(n, dtype=np.float32)
+    loader = make_loader(memory_eval_ds, shuffle=False, batch_size=batch_size, seed=0)
+    model.eval()
+    T = float(FAM_TEMPERATURE)
+    for idx, x, y in loader:
+        ids = idx.long()
+        x = x.to(DEVICE, non_blocking=True)
+        y = y.to(DEVICE, non_blocking=True).long()
+        logits = model(x)["logits"]
+        q = q_cpu[ids].to(DEVICE, non_blocking=True)
+        known = known_cpu[ids].to(DEVICE, non_blocking=True).long()
+        old_margin = margin_cpu[ids].to(DEVICE, non_blocking=True)
+        reliable = reliable_cpu[ids].to(DEVICE, non_blocking=True).bool()
+
+        current_error = (logits.argmax(dim=1) != y).float()
+        predictive_div = fam_predictive_divergence(logits, q, T)
+        if FAM_DIVERGENCE.lower() == "js":
+            divergence_norm = predictive_div / math.log(2.0)
+        else:
+            divergence_norm = predictive_div / torch.log(known.float().clamp_min(2.0))
+
+        old_logits = logits / T
+        class_axis = torch.arange(old_logits.shape[1], device=DEVICE)[None, :]
+        known_mask = class_axis < known[:, None]
+        old_logits = old_logits.masked_fill(~known_mask, -1e4)
+        old_prob = torch.softmax(old_logits, dim=1)
+        p_true = old_prob.gather(1, y[:, None]).squeeze(1)
+        true_mask = F.one_hot(y, num_classes=old_prob.shape[1]).bool()
+        p_other = old_prob.masked_fill(true_mask, -1.0).max(dim=1).values
+        current_margin = p_true - p_other
+        margin_drop = (F.relu(old_margin - current_margin) / 2.0).clamp(0.0, 1.0)
+
+        # Unreliable historical teachers cannot create artificial predictive-drift
+        # risk: for them, priority is driven only by current ground-truth error.
+        reliable_float = reliable.float()
+        score = (FAM_RISK_DIVERGENCE_WEIGHT * divergence_norm * reliable_float
+                 + FAM_RISK_MARGIN_WEIGHT * margin_drop * reliable_float
+                 + FAM_RISK_ERROR_WEIGHT * current_error)
+        risk[ids.numpy()] = score.clamp(0.0, FAM_MAX_RISK).float().cpu().numpy()
+        current_error_all[ids.numpy()] = current_error.float().cpu().numpy()
+
+    per_class = {}
+    for cls in np.unique(labels_np):
+        m = labels_np == int(cls)
+        per_class[str(int(cls))] = {
+            "count": int(m.sum()),
+            "risk_mean": float(np.mean(risk[m])),
+            "risk_p90": float(np.percentile(risk[m], 90)),
+            "current_error_rate": float(np.mean(current_error_all[m])),
+            "teacher_correct_rate": float(np.mean(np.asarray(teacher_correct, dtype=np.float32)[m])),
+            "teacher_confidence_mean": float(np.mean(np.asarray(teacher_confidence, dtype=np.float32)[m])),
+        }
+    summary = {
+        "mean": float(np.mean(risk)),
+        "p90": float(np.percentile(risk, 90)),
+        "max": float(np.max(risk)),
+        "teacher_correct_rate": float(np.mean(teacher_correct)),
+        "teacher_confidence_mean": float(np.mean(teacher_confidence)),
+        "per_class": per_class,
+    }
+    del loader, q_cpu, known_cpu, margin_cpu, reliable_cpu
+    return risk, summary
+
+
+def fam_priority_weights(risk_scores):
+    """Convert risk to smoothed, mean-one replay priorities (no memory item is starved)."""
+    r = np.asarray(risk_scores, dtype=np.float64)
+    if r.size == 0:
+        return r.astype(np.float64)
+    raw = np.power(np.maximum(r, 0.0) + 1e-3, FAM_PRIORITY_POWER)
+    raw = raw / max(float(raw.mean()), 1e-12)
+    w = FAM_PRIORITY_FLOOR + raw
+    w = w / max(float(w.mean()), 1e-12)
+    return w.astype(np.float64)
+
+
+def fam_epoch_indices(n_memory, n_current, risk_scores, memory_labels, seed):
+    """Balanced 50/50 uniform-anchor + risk replay within every old class.
+
+    Each old class receives the same replay quota (for the fixed per-class memory
+    protocol used here). Within each class, half the quota is uniform and half is
+    risk-weighted. Both halves use replacement, preserving v4's fixed replay count.
+    """
+    n_memory, n_current = int(n_memory), int(n_current)
+    labels = np.asarray(memory_labels, dtype=np.int64)
+    risks = np.asarray(risk_scores, dtype=np.float64)
+    if len(labels) != n_memory or len(risks) != n_memory:
+        raise ValueError("Class-balanced RFAM sampler received misaligned memory labels / risk scores.")
+    gen = torch.Generator().manual_seed(int(seed) % (2**63 - 1))
+    parts = []
+    replay_counts = {}
+    if n_memory > 0:
+        classes = np.sort(np.unique(labels))
+        if len(classes) == 0:
+            raise ValueError("RFAM memory is non-empty but has no class labels.")
+        # Fixed memory is configured to the same number per class. If a future
+        # protocol produces uneven counts, equal replay quotas are still used.
+        base_quota, remainder = divmod(n_memory, len(classes))
+        quotas = {int(c): base_quota for c in classes}
+        # Rotate any remainder by the sampler seed so uneven quotas do not
+        # systematically favor the lowest class IDs across runs.
+        if remainder:
+            offset = int(seed) % len(classes)
+            remainder_classes = np.roll(classes, -offset)[:remainder]
+            for c in remainder_classes:
+                quotas[int(c)] += 1
+        for c in classes:
+            loc = np.flatnonzero(labels == int(c))
+            quota = int(quotas[int(c)])
+            if quota == 0:
+                replay_counts[str(int(c))] = 0
+                continue
+            uniform_n = int(round(quota * float(FAM_REPLAY_UNIFORM_RATIO)))
+            uniform_n = min(quota, max(0, uniform_n))
+            risk_n = quota - uniform_n
+            class_parts = []
+            if uniform_n:
+                u = torch.randint(len(loc), (uniform_n,), generator=gen)
+                class_parts.append(torch.as_tensor(loc, dtype=torch.long)[u])
+            if risk_n:
+                class_risk = fam_priority_weights(risks[loc])
+                weights = torch.as_tensor(class_risk, dtype=torch.double)
+                r = torch.multinomial(weights, risk_n, replacement=True, generator=gen)
+                class_parts.append(torch.as_tensor(loc, dtype=torch.long)[r])
+            if class_parts:
+                class_draw = torch.cat(class_parts)
+                class_draw = class_draw[torch.randperm(len(class_draw), generator=gen)]
+                parts.append(class_draw)
+            replay_counts[str(int(c))] = quota
+        mem_draw = torch.cat(parts) if parts else torch.empty(0, dtype=torch.long)
+        if len(mem_draw) != n_memory:
+            raise RuntimeError(f"Class-balanced sampler emitted {len(mem_draw)} replay slots, expected {n_memory}.")
+        parts = [mem_draw]
+    if n_current > 0:
+        current = torch.randperm(n_current, generator=gen) + n_memory
+        parts.append(current)
+    if not parts:
+        return [], replay_counts
+    indices = torch.cat(parts)
+    indices = indices[torch.randperm(len(indices), generator=gen)]
+    return indices.tolist(), replay_counts
+
+
+def run_repo_selection_warmup(net, train_dataset, seed, task_id):
+    """Reproduce EarlyTrain.run(): 10 epochs, replacement sampling, SGD+Nesterov.
+
+    Important: EarlyTrain calls model.train() directly, so frozen old branches'
+    BatchNorm running statistics remain in training mode during selection warm-up.
+    This intentionally matches the released code; DER's subsequent learning phase
+    switches old branches to eval mode via set_der_training_mode().
+    """
+    torch.manual_seed(int(seed))
+    np.random.seed(int(seed))
+    optimizer = torch.optim.SGD(
+        filter(lambda p: p.requires_grad, net.parameters()),
+        lr=0.1, momentum=0.9, weight_decay=5e-4, nesterov=True
+    )
+    n = len(train_dataset)
+    losses = []
+    for epoch in range(WARMUP_EPOCHS):
+        net.train()  # matches EarlyTrain.train(); does not force old branches to eval
+        sampled = np.random.choice(np.arange(n), size=n, replace=True)
+        permuted = np.random.permutation(sampled)
+        batch_sampler = [permuted[i:i+BATCH_SIZE].tolist() for i in range(0, n, BATCH_SIZE)]
+        loader = DataLoader(train_dataset, batch_sampler=batch_sampler,
+                            num_workers=0, pin_memory=PIN_MEMORY)
+        total, seen = 0.0, 0
+        for _, x, y in loader:
+            x = x.to(DEVICE, non_blocking=True)
+            y = y.to(DEVICE, non_blocking=True).long()
+            optimizer.zero_grad(set_to_none=True)
+            logits = net(x)["logits"]
+            loss = F.cross_entropy(logits, y)
+            loss.backward()
+            optimizer.step()
+            total += float(loss.detach()) * len(y)
+            seen += len(y)
+        losses.append(total / max(1, seen))
+        del loader, batch_sampler, sampled, permuted
+        if (epoch + 1) in (1, 5, WARMUP_EPOCHS):
+            print(f"  [selection warm-up] task={task_id+1} epoch={epoch+1}/{WARMUP_EPOCHS} loss={losses[-1]:.4f}")
+    del optimizer
+    gc.collect()
+    if DEVICE.type == "cuda":
+        torch.cuda.empty_cache()
+    return losses
+
+
+@torch.no_grad()
+def infer_entropy_scores(model, loader):
+    """Entropy scores from the repository's stochastic train-transform view."""
+    model.eval()
+    n = len(loader.dataset)
+    entropy = np.empty(n, dtype=np.float32)
+    cursor = 0
+    for _, x, _y in loader:
+        x = x.to(DEVICE, non_blocking=True)
+        logits = model(x)["logits"]
+        logp = F.log_softmax(logits, dim=1)
+        p = logp.exp()
+        h = -(p * logp).sum(dim=1)
+        b = len(x)
+        entropy[cursor:cursor+b] = h.float().cpu().numpy()
+        cursor += b
+    if cursor != n:
+        raise RuntimeError(f"Entropy scoring returned {cursor} rows for dataset of {n}.")
+    return entropy
+
+
+@torch.no_grad()
+def infer_compact_features(model, loader, feature_cols):
+    """Deterministic CCMC feature moments; retain only fixed selected coordinates."""
+    model.eval()
+    n = len(loader.dataset)
+    compact = np.empty((n, len(feature_cols)), dtype=np.float32)
+    cols = torch.as_tensor(feature_cols, dtype=torch.long, device=DEVICE)
+    cursor = 0
+    for _, x, _y in loader:
+        x = x.to(DEVICE, non_blocking=True)
+        features = model(x)["features"].index_select(1, cols)
+        b = len(x)
+        compact[cursor:cursor+b] = features.float().cpu().numpy()
+        cursor += b
+    if cursor != n:
+        raise RuntimeError(f"CCMC feature extraction returned {cursor} rows for dataset of {n}.")
+    return compact
+
+
+
+def class_balanced_entropy_selection(labels, entropy, fraction, class_ids, seed):
+    """Class-balanced entropy selection with an exact global fraction.
+
+    Largest-remainder apportionment preserves the requested task-level coreset
+    count even when ImageNet100 classes have unequal numbers of training images.
+    Within each class, highest-entropy examples are retained.
+    """
+    labels = np.asarray(labels, dtype=np.int64)
+    entropy = np.asarray(entropy, dtype=np.float32)
+    present_classes = [int(c) for c in class_ids if np.any(labels == int(c))]
+    class_ids_arr = np.asarray(present_classes, dtype=np.int64)
+    class_indices = [np.flatnonzero(labels == c) for c in present_classes]
+    class_sizes = np.asarray([len(ix) for ix in class_indices], dtype=np.int64)
+    if class_sizes.size == 0:
+        return np.empty(0, dtype=np.int64), {}
+    fraction = float(fraction)
+    if not (0.0 < fraction <= 1.0):
+        raise ValueError(f"fraction must be in (0,1], got {fraction}")
+    total = int(class_sizes.sum())
+    target_total = min(total, max(len(class_sizes), int(round(total * fraction))))
+    if not FRACTION_BALANCED_BY_CLASS:
+        ranked = np.argsort(entropy, kind="mergesort")[::-1]
+        chosen = np.sort(ranked[:target_total]).astype(np.int64)
+        quotas = {int(c): int(np.sum(labels[chosen] == c)) for c in present_classes}
+        return chosen, quotas
+    raw_quota = class_sizes.astype(np.float64) * fraction
+    quota = np.floor(raw_quota).astype(np.int64)
+    quota = np.minimum(quota, class_sizes)
+    # At very small fractions, retain at least one sample per represented class.
+    quota = np.maximum(quota, 1)
+    delta = target_total - int(quota.sum())
+    remainders = raw_quota - np.floor(raw_quota)
+    if delta > 0:
+        order = np.lexsort((class_ids_arr, -remainders))
+        while delta > 0:
+            changed = False
+            for j in order:
+                if quota[j] < class_sizes[j]:
+                    quota[j] += 1
+                    delta -= 1
+                    changed = True
+                    if delta == 0:
+                        break
+            if not changed:
+                break
+    elif delta < 0:
+        order = np.lexsort((class_ids_arr, remainders))
+        while delta < 0:
+            changed = False
+            for j in order:
+                if quota[j] > 1:
+                    quota[j] -= 1
+                    delta += 1
+                    changed = True
+                    if delta == 0:
+                        break
+            if not changed:
+                break
+    selected = []
+    quotas = {}
+    for c, ids, k in zip(present_classes, class_indices, quota):
+        ranked = ids[np.argsort(entropy[ids], kind="mergesort")[::-1]]
+        selected.extend(ranked[:int(k)].tolist())
+        quotas[int(c)] = int(k)
+    selected = np.asarray(sorted(selected), dtype=np.int64)
+    if len(selected) != target_total:
+        raise RuntimeError(f"Quota allocation selected {len(selected)} samples; expected {target_total}.")
+    return selected, quotas
+
+# -------------------------- CCMC REFINEMENT ---------------------------------
+def _moment_objective(sum_x, sum_x2, count, target_mean, target_var):
+    mean = sum_x / float(count)
+    var = np.maximum(sum_x2 / float(count) - mean*mean, 1e-6)
+    tvar = np.maximum(target_var, 1e-6)
+    mean_term = np.mean(((mean-target_mean)**2) / (tvar + 1e-4))
+    var_term = np.mean((np.log(var)-np.log(tvar))**2)
+    return float(mean_term + CCMC_VARIANCE_WEIGHT*var_term)
+
+def ccmc_refine(selected, labels, entropy, features, class_ids, seed):
+    """Greedy class-preserving swaps minimizing full-vs-selected feature moments."""
+    if not CCMC_ENABLED or features is None:
+        return selected, {"pre_objective":np.nan,"post_objective":np.nan,"swaps":0,"gain":0.0}
+    rng = np.random.RandomState(seed + 271)
+    d = features.shape[1]
+    if d > CCMC_FEATURE_DIMS:
+        cols = np.sort(rng.choice(d, size=CCMC_FEATURE_DIMS, replace=False))
+        z = features[:,cols].astype(np.float32,copy=False)
+    else:
+        z = features.astype(np.float32,copy=False)
+    refined = set(np.asarray(selected,dtype=np.int64).tolist())
+    total_pre, total_post, total_swaps, n_classes = 0.0,0.0,0,0
+    for c in class_ids:
+        class_all = np.where(labels == c)[0]
+        class_sel = np.asarray(sorted(refined.intersection(class_all.tolist())),dtype=np.int64)
+        k = len(class_sel)
+        if k < 2 or len(class_all) <= k:
+            continue
+        class_mask = np.zeros(len(labels),dtype=bool)
+        class_mask[class_all] = True
+        selected_mask = np.zeros(len(labels),dtype=bool)
+        selected_mask[list(refined)] = True
+        remaining = class_all[~selected_mask[class_all]]
+        if len(remaining)==0:
+            continue
+        X = z[class_all]
+        target_mean = X.mean(axis=0)
+        target_var = X.var(axis=0)
+        sum_x = z[class_sel].sum(axis=0)
+        sum_x2 = (z[class_sel]**2).sum(axis=0)
+        pre = _moment_objective(sum_x,sum_x2,k,target_mean,target_var)
+        current = pre
+        total_pre += pre
+        # Preserve uncertainty ranking: replace only the lowest-entropy selected
+        # examples, using the highest-entropy candidates immediately outside quota.
+        n_remove = min(CCMC_REMOVE_POOL,max(1,k//4),k)
+        n_cand = min(CCMC_CANDIDATE_POOL,max(1,k),len(remaining))
+        remove_pool = class_sel[np.argsort(entropy[class_sel])[:n_remove]]
+        candidate_pool = remaining[np.argsort(entropy[remaining])[::-1][:n_cand]]
+        max_swaps = min(CCMC_MAX_SWAPS_PER_CLASS, max(1,int(math.ceil(k*CCMC_REPLACEMENT_RATIO))))
+        used_remove, used_add = set(), set()
+        for _ in range(max_swaps):
+            outs = np.asarray([i for i in remove_pool if int(i) not in used_remove],dtype=np.int64)
+            ins = np.asarray([i for i in candidate_pool if int(i) not in used_add],dtype=np.int64)
+            if len(outs)==0 or len(ins)==0: break
+            out_z, in_z = z[outs], z[ins]
+            new_sum = sum_x[None,None,:] - out_z[:,None,:] + in_z[None,:,:]
+            new_sum2 = sum_x2[None,None,:] - (out_z[:,None,:]**2) + (in_z[None,:,:]**2)
+            mu = new_sum / float(k)
+            vv = np.maximum(new_sum2/float(k)-mu*mu,1e-6)
+            mean_term = np.mean(((mu-target_mean[None,None,:])**2)/(target_var[None,None,:]+1e-4),axis=2)
+            var_term = np.mean((np.log(vv)-np.log(np.maximum(target_var,1e-6))[None,None,:])**2,axis=2)
+            moment_obj = mean_term + CCMC_VARIANCE_WEIGHT*var_term
+            # Use the entropy penalty only to break close candidate ties. It
+            # must never override the defining CCMC requirement: a replacement
+            # is accepted only if the unpenalized feature-moment mismatch falls.
+            ent_scale = float(np.std(entropy[class_all]) + 1e-8)
+            rank_penalty = np.maximum(0.0, entropy[outs][:,None]-entropy[ins][None,:]) / ent_scale
+            search_obj = moment_obj + CCMC_ENTROPY_PENALTY*rank_penalty
+            flat = int(np.argmin(search_obj))
+            oi, ii = np.unravel_index(flat,search_obj.shape)
+            best_moment = float(moment_obj[oi,ii])
+            if best_moment >= current - 1e-10:
+                break
+            out_i, in_i = int(outs[oi]), int(ins[ii])
+            refined.remove(out_i); refined.add(in_i)
+            sum_x = sum_x - z[out_i] + z[in_i]
+            sum_x2 = sum_x2 - z[out_i]**2 + z[in_i]**2
+            current = _moment_objective(sum_x,sum_x2,k,target_mean,target_var)
+            used_remove.add(out_i); used_add.add(in_i)
+            total_swaps += 1
+        total_post += current
+        n_classes += 1
+    out = np.asarray(sorted(refined),dtype=np.int64)
+    if n_classes == 0:
+        return out,{"pre_objective":0.0,"post_objective":0.0,"swaps":0,"gain":0.0}
+    pre_m, post_m = total_pre/n_classes, total_post/n_classes
+    return out,{"pre_objective":float(pre_m),"post_objective":float(post_m),"swaps":int(total_swaps),"gain":float(pre_m-post_m)}
+
+# --------------------------- MEMORY / HERDING -------------------------------
+@torch.no_grad()
+def extract_feature_subset(model, dataset, local_indices, batch_size=64):
+    """Preallocated feature extraction; avoids retaining duplicate batch arrays."""
+    local_indices = np.asarray(local_indices, dtype=np.int64)
+    if len(local_indices) == 0:
+        return np.empty((0, model.feature_dim), dtype=np.float32)
+    subset_ds = Subset(dataset, local_indices.tolist())
+    loader = make_loader(subset_ds, shuffle=False, batch_size=batch_size, seed=0)
+    model.eval()
+    feats = np.empty((len(local_indices), model.feature_dim), dtype=np.float32)
+    cursor = 0
+    for _, x, _y in loader:
+        out = model(x.to(DEVICE, non_blocking=True))["features"]
+        arr = out.float().cpu().numpy()
+        feats[cursor:cursor+len(arr)] = arr
+        cursor += len(arr)
+    del loader, subset_ds
+    return feats
+
+
+def herding_indices(features, m):
+    """PYCIL class-mean herding, using an O(N) distance update per iteration."""
+    V = np.asarray(features, dtype=np.float32)
+    n = len(V)
+    m = min(int(m), n)
+    if m <= 0:
+        return np.empty(0, dtype=np.int64)
+    V = V / (np.linalg.norm(V, axis=1, keepdims=True) + 1e-8)
+    class_mean = V.mean(axis=0)
+    selected = np.empty(m, dtype=np.int64)
+    selected_mask = np.zeros(n, dtype=bool)
+    selected_sum = np.zeros(V.shape[1], dtype=np.float32)
+    v_norm2 = np.einsum("ij,ij->i", V, V)
+    for k in range(1, m + 1):
+        target = k * class_mean - selected_sum
+        # argmin_i ||V_i - target||^2; avoids allocating an N x D temporary.
+        dist = v_norm2 - 2.0 * (V @ target) + float(np.dot(target, target))
+        dist[selected_mask] = np.inf
+        idx = int(np.argmin(dist))
+        selected[k-1] = idx
+        selected_mask[idx] = True
+        selected_sum += V[idx]
+    return selected
+
+
+@torch.no_grad()
+def capture_fam_teacher_targets(model, dataset, local_indices, known_classes, batch_size=128):
+    """Store softened targets, old-class margins, teacher correctness and confidence."""
+    local_indices = np.asarray(local_indices, dtype=np.int64)
+    if len(local_indices) == 0:
+        return [], [], [], []
+    subset = Subset(dataset, local_indices.tolist())
+    loader = make_loader(subset, shuffle=False, batch_size=batch_size, seed=0)
+    probs = np.empty((len(local_indices), int(known_classes)), dtype=np.float16)
+    margins = np.empty(len(local_indices), dtype=np.float16)
+    correct = np.empty(len(local_indices), dtype=np.bool_)
+    confidence = np.empty(len(local_indices), dtype=np.float16)
+    cursor = 0
+    model.eval()
+    T = float(FAM_TEMPERATURE)
+    for _, x, y in loader:
+        x = x.to(DEVICE, non_blocking=True)
+        y = y.to(DEVICE, non_blocking=True).long()
+        raw_logits = model(x)["logits"][:, :int(known_classes)]
+        logits = raw_logits / T
+        p = torch.softmax(logits, dim=1)
+        p_true = p.gather(1, y[:, None]).squeeze(1)
+        true_mask = F.one_hot(y, num_classes=int(known_classes)).bool()
+        p_other = p.masked_fill(true_mask, -1.0).max(dim=1).values
+        margin = p_true - p_other
+        teacher_pred = raw_logits.argmax(dim=1)
+        teacher_conf = torch.softmax(raw_logits, dim=1).max(dim=1).values
+        b = len(y)
+        probs[cursor:cursor+b] = p.float().cpu().numpy().astype(np.float16)
+        margins[cursor:cursor+b] = margin.float().cpu().numpy().astype(np.float16)
+        correct[cursor:cursor+b] = (teacher_pred == y).cpu().numpy()
+        confidence[cursor:cursor+b] = teacher_conf.float().cpu().numpy().astype(np.float16)
+        cursor += b
+    del loader, subset
+    return ([row.copy() for row in probs], margins.astype(np.float32).tolist(),
+            correct.astype(np.bool_).tolist(), confidence.astype(np.float32).tolist())
+
+
+def update_memory(model, train_eval_ds, current_task_indices, selected_indices,
+                  current_class_ids, old_memory_items, old_memory_labels,
+                  old_teacher_probs, old_teacher_known_counts, old_teacher_margins,
+                  old_teacher_correct, old_teacher_confidence, dataset_name, known_classes):
+    """Update fixed per-class exemplar memory and append immutable FAM targets."""
+    per_class = MEMORY_PER_CLASS[dataset_name]
+    new_items = list(old_memory_items)
+    new_labels = list(old_memory_labels)
+    new_teacher_probs = list(old_teacher_probs)
+    new_teacher_known = list(old_teacher_known_counts)
+    new_teacher_margins = list(old_teacher_margins)
+    new_teacher_correct = list(old_teacher_correct)
+    new_teacher_confidence = list(old_teacher_confidence)
+    new_local_indices = []
+    source = (np.asarray(selected_indices, dtype=np.int64) if MEMORY_SOURCE_IS_SELECTED_CORESET
+              else np.arange(len(train_eval_ds), dtype=np.int64))
+    labels = train_eval_ds.labels
+    for c in current_class_ids:
+        candidates = source[labels[source] == int(c)]
+        if len(candidates) < per_class:
+            full_c = np.flatnonzero(labels == int(c))
+            missing = per_class - len(candidates)
+            present = set(map(int, candidates.tolist()))
+            extras = np.asarray([i for i in full_c if int(i) not in present], dtype=np.int64)
+            candidates = np.concatenate([candidates, extras[:missing]])
+            print(f"  [memory fallback] class={c}: supplemented {min(missing,len(extras))} candidates from full task")
+        if len(candidates) < per_class:
+            raise RuntimeError(
+                f"Class {c} has only {len(candidates)} eligible training examples; "
+                f"cannot build the required {per_class}-exemplar memory."
+            )
+        feats = extract_feature_subset(model, train_eval_ds, candidates, batch_size=64)
+        picked_pos = herding_indices(feats, per_class)
+        for pos in picked_pos:
+            local_idx = int(candidates[int(pos)])
+            item = train_eval_ds.items[local_idx]
+            if not isinstance(item, (str, Path)):
+                item = np.array(item, copy=True)
+            new_items.append(item)
+            new_labels.append(int(c))
+            new_local_indices.append(local_idx)
+        del feats
+        gc.collect()
+
+    if FAM_ENABLED:
+        targets, margins, correct_flags, confidence = capture_fam_teacher_targets(
+            model, train_eval_ds, new_local_indices, known_classes
+        )
+        new_teacher_probs.extend(targets)
+        new_teacher_known.extend([int(known_classes)] * len(targets))
+        new_teacher_margins.extend(margins)
+        new_teacher_correct.extend(correct_flags)
+        new_teacher_confidence.extend(confidence)
+    else:
+        new_teacher_probs.extend([np.asarray([], dtype=np.float16) for _ in new_local_indices])
+        new_teacher_known.extend([0] * len(new_local_indices))
+        new_teacher_margins.extend([0.0] * len(new_local_indices))
+        new_teacher_correct.extend([False] * len(new_local_indices))
+        new_teacher_confidence.extend([0.0] * len(new_local_indices))
+
+    if FAM_ENABLED and not (len(new_items) == len(new_labels) == len(new_teacher_probs)
+                            == len(new_teacher_known) == len(new_teacher_margins)
+                            == len(new_teacher_correct) == len(new_teacher_confidence)):
+        raise RuntimeError("RFAM memory metadata is not aligned after exemplar update.")
+    return (new_items, np.asarray(new_labels, dtype=np.int64), new_teacher_probs,
+            new_teacher_known, new_teacher_margins, new_teacher_correct, new_teacher_confidence)
+
+
+
+# ------------------------------- EVALUATION ---------------------------------
+@torch.no_grad()
+def evaluate_after_task(model, test_items, test_orig_labels, class_to_incremental,
+                        class_order, learned_task, increment, image_size, eval_tf, batch_size=128):
+    seen_orig = class_order[:(learned_task+1)*increment]
+    mask = np.isin(test_orig_labels, seen_orig)
+    ids = np.flatnonzero(mask)
+    items = [test_items[int(i)] for i in ids]
+    original = np.asarray(test_orig_labels[mask], dtype=np.int64)
+    labels = np.asarray([class_to_incremental[int(v)] for v in original], dtype=np.int64)
+    ds = IndexedVisionDataset(items, labels, eval_tf, image_size)
+    loader = make_loader(ds, shuffle=False, batch_size=batch_size, seed=0)
+    model.eval()
+    nclasses = (learned_task+1)*increment
+    conf = np.zeros((nclasses, nclasses), dtype=np.int64)
+    class_total = np.zeros(nclasses, dtype=np.int64)
+    class_correct = np.zeros(nclasses, dtype=np.int64)
+    total_correct = 0
+    total = 0
+    for _, x, y in loader:
+        logits = model(x.to(DEVICE, non_blocking=True))["logits"]
+        pred = logits.argmax(1).cpu().numpy().astype(np.int64)
+        true = y.numpy().astype(np.int64)
+        total_correct += int((pred == true).sum())
+        total += len(true)
+        np.add.at(conf, (true, pred), 1)
+        np.add.at(class_total, true, 1)
+        np.add.at(class_correct, true, (pred == true).astype(np.int64))
+    task_acc = []
+    for task_id in range(learned_task+1):
+        lo, hi = task_id*increment, (task_id+1)*increment
+        n = int(class_total[lo:hi].sum())
+        c = int(class_correct[lo:hi].sum())
+        task_acc.append(float(100*c/n) if n else float("nan"))
+    per_class = {str(i): (float(100*class_correct[i]/class_total[i]) if class_total[i] else float("nan"))
+                 for i in range(nclasses)}
+    total_acc = float(100*total_correct/max(1,total))
+    del loader, ds, items
+    return total_acc, task_acc, per_class, conf.tolist()
+
+
+
+def compute_forgetting_bwt(task_matrix):
+    mat=np.asarray([[np.nan if v is None else v for v in row] for row in task_matrix],dtype=float)
+    if len(mat)==0: return float("nan"),float("nan")
+    final=mat[-1]
+    forget=[]; bwt=[]
+    for j in range(max(0,len(mat)-1)):
+        valid=mat[j:,j]
+        valid=valid[np.isfinite(valid)]
+        if len(valid):
+            forget.append(float(np.max(valid)-final[j]))
+            bwt.append(float(final[j]-mat[j,j]))
+    return (float(np.mean(forget)) if forget else 0.0,
+            float(np.mean(bwt)) if bwt else 0.0)
+
+@torch.no_grad()
+def save_tsne_diagnostic(model, test_items_all, test_orig_all, class_to_inc, class_order,
+                         learned_classes, image_size, eval_tf, dataset_name, fraction, seed):
+    """Save a final-model t-SNE diagnostic for a representative 20%/80% run."""
+    if not RUN_TSNE or not SKLEARN_OK:
+        return
+    if not (abs(fraction-0.20)<1e-9 or abs(fraction-0.80)<1e-9):
+        return
+    designated_seed = min(PAPER_SEEDS if RUN_PROFILE.lower()=="paper" else PILOT_SEEDS)
+    if seed != designated_seed:
+        return
+    seen_orig = class_order[:learned_classes]
+    rng = np.random.RandomState(seed + int(fraction*10000) + 991)
+    picked_items=[]; picked_labels=[]
+    for orig in seen_orig:
+        ids=np.where(test_orig_all==orig)[0]
+        if len(ids)==0: continue
+        n=min(TSNE_MAX_PER_CLASS,len(ids))
+        chosen=rng.choice(ids,size=n,replace=False)
+        inc=int(class_to_inc[int(orig)])
+        picked_items.extend([test_items_all[int(i)] for i in chosen])
+        picked_labels.extend([inc]*len(chosen))
+    if len(picked_labels)<10:
+        return
+    ds=IndexedVisionDataset(picked_items,np.asarray(picked_labels),eval_tf,image_size)
+    loader=make_loader(ds,shuffle=False,batch_size=128)
+    model.eval(); feats=[]; labels=[]
+    for _,x,y in loader:
+        out=model(x.to(DEVICE,non_blocking=True))
+        feats.append(out["features"].detach().float().cpu().numpy())
+        labels.append(y.numpy())
+    X=np.concatenate(feats).astype(np.float32); y=np.concatenate(labels).astype(np.int64)
+    X=X/(np.linalg.norm(X,axis=1,keepdims=True)+1e-8)
+    # PCA first keeps t-SNE stable and tractable when DER has many expanded branches.
+    if X.shape[1]>50:
+        X=PCA(n_components=50,random_state=seed).fit_transform(X)
+    perplexity=max(5,min(30,(len(y)-1)//3))
+    try:
+        tsne=TSNE(n_components=2,perplexity=perplexity,init="pca",learning_rate="auto",
+                  max_iter=1000,random_state=seed)
+    except TypeError:
+        tsne=TSNE(n_components=2,perplexity=perplexity,init="pca",learning_rate="auto",
+                  n_iter=1000,random_state=seed)
+    emb=tsne.fit_transform(X)
+    outdir=Path(OUTPUT_DIR)/"tsne"/dataset_name
+    outdir.mkdir(parents=True,exist_ok=True)
+    tag=f"{int(fraction*100)}pct_seed{seed}"
+    pd.DataFrame({"x":emb[:,0],"y":emb[:,1],"incremental_class":y}).to_csv(outdir/f"{tag}_embedding.csv",index=False)
+    fig,ax=plt.subplots(figsize=(8,6))
+    scatter=ax.scatter(emb[:,0],emb[:,1],c=y,cmap="gist_ncar",s=9,alpha=.72,linewidths=0)
+    if len(np.unique(y))<=20:
+        handles,labels_ = scatter.legend_elements(num=None)
+        ax.legend(handles,[f"Class {int(v)}" for v in np.unique(y)],title="Class",fontsize=7,ncol=2,bbox_to_anchor=(1.02,1),loc="upper left")
+    ax.set(title=f"{dataset_name}: final CCMC-RFAM-DER feature t-SNE ({fraction:.0%} coreset)",xlabel="t-SNE 1",ylabel="t-SNE 2")
+    fig.tight_layout(); fig.savefig(outdir/f"{tag}_tsne.png",dpi=PLOT_DPI,bbox_inches="tight"); plt.close(fig)
+    print(f"[t-SNE] Saved {outdir/f'{tag}_tsne.png'}")
+
+# -------------------------------- CHECKPOINTS -------------------------------
+def ckpt_path(dataset_name,fraction,seed):
+    ftag=f"{int(round(fraction*100)):02d}pct"
+    return Path(OUTPUT_DIR)/"checkpoints"/dataset_name/ftag/f"seed_{seed}.pt"
+
+
+def experiment_signature(dataset_name, fraction, seed, dataset_meta=None):
+    """Hash every setting that changes learned weights or selected samples."""
+    cfg = {
+        "code_version": CODE_VERSION,
+        "dataset": str(dataset_name), "fraction": float(fraction), "seed": int(seed),
+        "dataset_meta": dataset_meta or {},
+        "imagenet100_root": str(IMAGENET100_ROOT),
+        "memory_source_is_selected_coreset": bool(MEMORY_SOURCE_IS_SELECTED_CORESET),
+        "memory_per_class": int(MEMORY_PER_CLASS[dataset_name]),
+        "ccmc_enabled": bool(CCMC_ENABLED), "ccmc_replacement_ratio": float(CCMC_REPLACEMENT_RATIO),
+        "ccmc_max_swaps_per_class": int(CCMC_MAX_SWAPS_PER_CLASS),
+        "ccmc_feature_dims": int(CCMC_FEATURE_DIMS), "ccmc_candidate_pool": int(CCMC_CANDIDATE_POOL),
+        "ccmc_remove_pool": int(CCMC_REMOVE_POOL), "ccmc_variance_weight": float(CCMC_VARIANCE_WEIGHT),
+        "ccmc_entropy_penalty": float(CCMC_ENTROPY_PENALTY),
+        "fam_enabled": bool(FAM_ENABLED), "fam_kd_weight": float(FAM_KD_WEIGHT),
+        "fam_margin_weight": float(FAM_MARGIN_WEIGHT), "fam_temperature": float(FAM_TEMPERATURE),
+        "fam_replay_policy": FAM_REPLAY_POLICY,
+        "fam_replay_uniform_ratio": float(FAM_REPLAY_UNIFORM_RATIO),
+        "fam_reliability_gate": bool(FAM_RELIABILITY_GATE),
+        "fam_divergence": str(FAM_DIVERGENCE),
+        "fam_ramp_epochs": int(FAM_RAMP_EPOCHS), "fam_risk_refresh_every": int(FAM_RISK_REFRESH_EVERY),
+        "fam_risk_weights": [float(FAM_RISK_DIVERGENCE_WEIGHT), float(FAM_RISK_MARGIN_WEIGHT), float(FAM_RISK_ERROR_WEIGHT)],
+        "fam_priority": [float(FAM_PRIORITY_POWER), float(FAM_PRIORITY_FLOOR)],
+        "batch_size": int(BATCH_SIZE), "warmup_epochs": int(WARMUP_EPOCHS),
+        "learning_epochs": int(LEARNING_EPOCHS), "use_amp": bool(USE_AMP),
+        "selection_optimizer": {"name": "SGD", "lr": 0.1, "momentum": 0.9, "weight_decay": 5e-4, "nesterov": True},
+        "learning_optimizer": {"name": "SGD", "lr": 0.1, "momentum": 0.9,
+                               "weight_decay_initial": 5e-4, "weight_decay_incremental": 2e-4,
+                               "milestones": [60], "gamma": 0.1},
+        "selector": BASE_SELECTOR, "class_balanced_selection": bool(FRACTION_BALANCED_BY_CLASS),
+    }
+    payload = json.dumps(cfg, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+def _rng_state():
+    state = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng_state(state):
+    if not state:
+        return
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if torch.cuda.is_available() and state.get("cuda") is not None:
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def save_checkpoint(path, payload):
+    """Atomic checkpoint replacement: a killed write cannot corrupt last good state."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    payload["code_version"] = CODE_VERSION
+    payload["rng_state"] = _rng_state()
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def safe_torch_load(path):
+    try:
+        return torch.load(path, map_location="cpu", weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location="cpu")
+
+
+def save_json(path, obj):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(path).with_suffix(Path(path).suffix + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2, default=lambda x: x.item() if isinstance(x, np.generic) else str(x))
+    os.replace(tmp, path)
+
+
+
+# ----------------------------- ONE RUN --------------------------------------
+def run_one(dataset_name, fraction, seed, raw_data):
+    (train_items_all, train_orig_all, test_items_all, test_orig_all,
+     class_names, image_size) = raw_data
+    set_seed(seed)
+    n_classes = len(class_names)
+    increment = 2 if dataset_name == "cifar10" else 10
+    n_tasks = n_classes // increment
+    if n_classes % increment:
+        raise ValueError(f"{dataset_name}: {n_classes} classes not divisible by increment {increment}.")
+
+    # Mirrors DataManager._setup_data: seeded class-order permutation.
+    class_order = np.random.RandomState(seed).permutation(n_classes).tolist()
+    class_to_inc = {int(orig): int(pos) for pos, orig in enumerate(class_order)}
+    train_inc = np.asarray([class_to_inc[int(y)] for y in train_orig_all], dtype=np.int64)
+    train_tf, eval_tf = (cifar_transforms(dataset_name) if image_size == 32 else imagenet_transforms())
+
+    net = DERNet(image_size=image_size).to(DEVICE)
+    memory_items, memory_labels = [], np.empty(0, dtype=np.int64)
+    fam_teacher_probs, fam_teacher_known_counts, fam_teacher_margins = [], [], []
+    fam_teacher_correct, fam_teacher_confidence = [], []
+    fam_records = []
+    task_matrix, overall_curve = [], []
+    selected_records, ccmc_records, task_loss_records = [], [], []
+    final_confusion = None
+    cp = ckpt_path(dataset_name, fraction, seed)
+    dataset_meta = {
+        "train_count": int(len(train_orig_all)), "test_count": int(len(test_orig_all)),
+        "num_classes": int(n_classes), "image_size": int(image_size),
+        "class_names_sha1": hashlib.sha1("\n".join(map(str, class_names)).encode("utf-8")).hexdigest(),
+    }
+    # For ImageFolder datasets, class names and counts alone are not a unique
+    # identity (two ImageNet100 mirrors can have identical metadata). Hash the
+    # ordered relative sample paths so a checkpoint cannot be resumed on a
+    # different data root with the same class folders.
+    if image_size != 32:
+        path_hash = hashlib.sha1()
+        for sample_path in list(train_items_all) + list(test_items_all):
+            path_hash.update(str(sample_path).encode("utf-8"))
+            path_hash.update(b"\0")
+        dataset_meta["sample_paths_sha1"] = path_hash.hexdigest()
+    run_signature = experiment_signature(dataset_name, fraction, seed, dataset_meta)
+    completed_tasks, active = 0, None
+    elapsed_before_resume = 0.0
+    run_start = time.time()
+
+    if RESUME_FROM_TASK_CHECKPOINTS and cp.exists():
+        payload = safe_torch_load(cp)
+        if (payload.get("code_version") == CODE_VERSION
+                and payload.get("config_signature") == run_signature
+                and payload.get("class_order") == class_order):
+            completed_tasks = int(payload.get("completed_tasks", 0))
+            active = payload.get("active_task")
+            branch_count = completed_tasks + (1 if active is not None else 0)
+            for t in range(branch_count):
+                net.add_task((t+1)*increment, increment)
+            net.load_state_dict(payload["model_state_dict"])
+            net.to(DEVICE)
+            memory_items = payload.get("memory_items", [])
+            memory_labels = np.asarray(payload.get("memory_labels", []), dtype=np.int64)
+            fam_teacher_probs = payload.get("fam_teacher_probs", [])
+            fam_teacher_known_counts = payload.get("fam_teacher_known_counts", [])
+            fam_teacher_margins = payload.get("fam_teacher_margins", [])
+            fam_teacher_correct = payload.get("fam_teacher_correct", [])
+            fam_teacher_confidence = payload.get("fam_teacher_confidence", [])
+            fam_records = payload.get("fam_records", [])
+            if FAM_ENABLED and not (len(memory_items) == len(fam_teacher_probs)
+                                    == len(fam_teacher_correct) == len(fam_teacher_confidence)):
+                raise RuntimeError("Checkpoint RFAM metadata is incomplete; refusing unsafe resume.")
+            task_matrix = payload.get("task_matrix", [])
+            overall_curve = payload.get("overall_curve", [])
+            selected_records = payload.get("selected_records", [])
+            ccmc_records = payload.get("ccmc_records", [])
+            task_loss_records = payload.get("task_loss_records", [])
+            final_confusion = payload.get("final_confusion")
+            elapsed_before_resume = float(payload.get("elapsed_seconds", 0.0))
+            _restore_rng_state(payload.get("rng_state"))
+            if active is None:
+                print(f"[RESUME] {dataset_name} {fraction:.0%} seed={seed}: completed {completed_tasks}/{n_tasks} tasks")
+            else:
+                print(f"[RESUME] {dataset_name} {fraction:.0%} seed={seed}: task {active['task_id']+1}/{n_tasks}, learning epoch {active['epoch_completed']}/{LEARNING_EPOCHS}")
+        else:
+            print(f"[CHECKPOINT] Ignoring incompatible checkpoint (version/order mismatch): {cp}")
+
+    def make_task_data(task_id):
+        known = task_id * increment
+        total = (task_id + 1) * increment
+        class_ids = list(range(known, total))
+        global_indices = np.flatnonzero(np.isin(train_inc, class_ids))
+        # Keep image arrays as references/views; no extra full-task pixel copy.
+        items = [train_items_all[int(i)] for i in global_indices]
+        labels = train_inc[global_indices]
+        train_aug = IndexedVisionDataset(items, labels, train_tf, image_size)
+        train_eval = IndexedVisionDataset(items, labels, eval_tf, image_size)
+        return items, labels, class_ids, train_aug, train_eval
+
+    def make_learning_dataset(train_aug, selected):
+        parts = []
+        if len(memory_items):
+            mem_ds = IndexedVisionDataset(memory_items, memory_labels, train_tf, image_size)
+            parts.append(mem_ds)
+        parts.append(Subset(train_aug, np.asarray(selected, dtype=np.int64).tolist()))
+        return ConcatDataset(parts) if len(parts) > 1 else parts[0]
+
+    def make_fam_learning_dataset(train_aug, selected, current_num_classes):
+        return FAMTrainingDataset(
+            memory_items, memory_labels, fam_teacher_probs,
+            fam_teacher_known_counts, fam_teacher_margins,
+            fam_teacher_correct, fam_teacher_confidence,
+            train_aug, selected, train_tf, image_size, current_num_classes
+        )
+
+    def optimizer_for(task_id):
+        wd = 5e-4 if task_id == 0 else 2e-4
+        opt = torch.optim.SGD(filter(lambda p: p.requires_grad, net.parameters()),
+                              lr=0.1, momentum=0.9, weight_decay=wd)
+        sch = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=[60], gamma=0.1)
+        return opt, sch
+
+    # Restore active task context if a mid-task checkpoint exists.
+    task_id = completed_tasks
+    if active is not None:
+        task_id = int(active["task_id"])
+
+    while task_id < n_tasks:
+        t0 = time.time()
+        known = task_id * increment
+        total = (task_id + 1) * increment
+        current_items, task_labels, current_class_ids, train_aug, train_eval = make_task_data(task_id)
+
+        if active is None:
+            # New branch, exactly as DERNet.update_fc: clone prior feature extractor.
+            net.add_task(total, increment)
+            net.to(DEVICE)
+            print(f"\n[START TASK] {dataset_name} {fraction:.0%} seed={seed} task={task_id+1}/{n_tasks}")
+
+            warm_losses = run_repo_selection_warmup(net, train_aug, seed, task_id)
+
+            # Uncertainty.rank_uncertainty uses the train-mode dataset transforms.
+            # Keep compact deterministic coordinates only, avoiding full feature dumps.
+            feat_dim = net.feature_dim
+            rng_cols = np.random.RandomState(seed + task_id*271 + 991)
+            feature_cols = np.sort(rng_cols.choice(feat_dim, size=min(CCMC_FEATURE_DIMS, feat_dim), replace=False))
+            score_loader = make_loader(train_aug, shuffle=False, batch_size=128, seed=seed+task_id)
+            entropy = infer_entropy_scores(net, score_loader)
+            del score_loader
+            # Moment calibration uses deterministic views to avoid matching
+            # augmentation noise rather than the underlying class geometry.
+            feature_loader = make_loader(train_eval, shuffle=False, batch_size=128, seed=seed+task_id)
+            compact_features = infer_compact_features(net, feature_loader, feature_cols)
+            del feature_loader
+            selected, quotas = class_balanced_entropy_selection(
+                task_labels, entropy, fraction, current_class_ids, seed+task_id
+            )
+            pre_n = len(selected)
+            selected, ccmc_stats = ccmc_refine(
+                selected, task_labels, entropy, compact_features, current_class_ids, seed+task_id
+            )
+            selected = np.asarray(sorted(selected), dtype=np.int64)
+            if len(selected) != pre_n or len(np.unique(selected)) != len(selected):
+                raise RuntimeError("CCMC changed coreset cardinality or introduced duplicate sample indices.")
+            for cls_id, quota in quotas.items():
+                actual = int(np.sum(task_labels[selected] == int(cls_id)))
+                if actual != int(quota):
+                    raise RuntimeError(f"CCMC changed class quota for class {cls_id}: {actual} != {quota}.")
+            selected_record = {
+                "task": task_id+1, "selected_count": int(len(selected)),
+                "current_task_count": int(len(task_labels)),
+                "selected_fraction": float(len(selected)/max(1,len(task_labels))),
+                "class_quotas": {str(k): int(v) for k,v in quotas.items()},
+                "pre_ccmc_selected_count": int(pre_n)
+            }
+            selected_records.append(selected_record)
+            ccmc_records.append({"task": task_id+1, **ccmc_stats})
+            del entropy, compact_features
+            gc.collect()
+            if DEVICE.type == "cuda": torch.cuda.empty_cache()
+
+            optimizer, scheduler = optimizer_for(task_id)
+            epoch_logs = []
+            active = {
+                "task_id": task_id, "selected_indices": selected.tolist(),
+                "quotas": {str(k): int(v) for k,v in quotas.items()},
+                "ccmc_stats": ccmc_stats, "warm_losses": warm_losses,
+                "epoch_completed": 0, "epoch_logs": epoch_logs,
+                "optimizer_state_dict": None, "scheduler_state_dict": None,
+                "fam_risk_scores": None, "fam_risk_summary": None
+            }
+            # Save before long learning phase: task selection is not repeated after restart.
+            save_checkpoint(cp, {
+                "completed_tasks": completed_tasks, "active_task": active, "config_signature": run_signature, "elapsed_seconds": elapsed_before_resume + (time.time()-run_start),
+                "model_state_dict": net.state_dict(), "memory_items": memory_items,
+                "memory_labels": memory_labels, "fam_teacher_probs": fam_teacher_probs,
+                "fam_teacher_known_counts": fam_teacher_known_counts,
+                "fam_teacher_margins": fam_teacher_margins,
+                "fam_teacher_correct": fam_teacher_correct,
+                "fam_teacher_confidence": fam_teacher_confidence,
+                "fam_records": fam_records,
+                "task_matrix": task_matrix,
+                "overall_curve": overall_curve, "selected_records": selected_records,
+                "ccmc_records": ccmc_records, "task_loss_records": task_loss_records,
+                "final_confusion": final_confusion, "class_order": class_order
+            })
+            start_epoch = 0
+        else:
+            selected = np.asarray(active["selected_indices"], dtype=np.int64)
+            ccmc_stats = active["ccmc_stats"]
+            warm_losses = active["warm_losses"]
+            epoch_logs = active.get("epoch_logs", [])
+            optimizer, scheduler = optimizer_for(task_id)
+            if active.get("optimizer_state_dict") is not None:
+                optimizer.load_state_dict(active["optimizer_state_dict"])
+                scheduler.load_state_dict(active["scheduler_state_dict"])
+            start_epoch = int(active.get("epoch_completed", 0))
+
+        if FAM_ENABLED and task_id > 0 and len(memory_items):
+            learning_ds = make_fam_learning_dataset(train_aug, selected, total)
+        else:
+            learning_ds = make_learning_dataset(train_aug, selected)
+
+        fam_risk_scores = (active.get("fam_risk_scores") if active is not None else None)
+        fam_risk_summary = (active.get("fam_risk_summary") if active is not None else None)
+        for ep in range(start_epoch, LEARNING_EPOCHS):
+            loader_seed = seed + task_id*2027 + 7 + ep*100003
+            if FAM_ENABLED and task_id > 0 and len(memory_items):
+                need_refresh = (fam_risk_scores is None or ep == start_epoch
+                                or (ep % max(1, FAM_RISK_REFRESH_EVERY) == 0))
+                if need_refresh:
+                    memory_eval_ds = IndexedVisionDataset(memory_items, memory_labels, eval_tf, image_size)
+                    fam_risk_scores, fam_risk_summary = compute_fam_risk(
+                        net, memory_eval_ds, fam_teacher_probs, fam_teacher_known_counts,
+                        fam_teacher_margins, fam_teacher_correct, fam_teacher_confidence,
+                        memory_labels, total
+                    )
+                    del memory_eval_ds
+                    risk_record = {"task": task_id+1, "learning_epoch": ep,
+                                   "mean_risk": fam_risk_summary["mean"],
+                                   "p90_risk": fam_risk_summary["p90"],
+                                   "max_risk": fam_risk_summary["max"],
+                                   "teacher_correct_rate": fam_risk_summary["teacher_correct_rate"],
+                                   "teacher_confidence_mean": fam_risk_summary["teacher_confidence_mean"],
+                                   "per_class": fam_risk_summary["per_class"]}
+                    fam_records.append(risk_record)
+                    active["fam_risk_scores"] = fam_risk_scores.tolist()
+                    active["fam_risk_summary"] = fam_risk_summary
+                    gc.collect()
+                    if DEVICE.type == "cuda": torch.cuda.empty_cache()
+
+                fam_indices, replay_counts = fam_epoch_indices(
+                    len(memory_items), len(selected), fam_risk_scores,
+                    memory_labels, loader_seed + 31337
+                )
+                learning_loader = DataLoader(
+                    learning_ds, batch_size=BATCH_SIZE, sampler=fam_indices,
+                    num_workers=0, pin_memory=PIN_MEMORY, persistent_workers=False
+                )
+                fam_strength = min(1.0, float(ep+1) / max(1, FAM_RAMP_EPOCHS))
+                row = train_epoch_der_fam(
+                    net, learning_loader, optimizer, known, epoch_strength=fam_strength
+                )
+                row["fam_strength"] = fam_strength
+                row["fam_risk_mean"] = float(fam_risk_summary["mean"] if fam_risk_summary else 0.0)
+                row["fam_replay_counts"] = replay_counts
+                row["fam_replay_frequencies"] = {k: float(v / max(1, len(memory_items))) for k, v in replay_counts.items()}
+                row["fam_teacher_reliability_by_class"] = (fam_risk_summary or {}).get("per_class", {})
+                row["epoch"] = ep+1
+            else:
+                learning_loader = make_loader(learning_ds, shuffle=True, batch_size=BATCH_SIZE,
+                                              seed=loader_seed)
+                if task_id == 0:
+                    loss_value = train_epoch_warmup(net, learning_loader, optimizer)
+                    row = {"epoch": ep+1, "loss": loss_value}
+                else:
+                    row = train_epoch_der(net, learning_loader, optimizer, known)
+                    row["epoch"] = ep+1
+            scheduler.step()
+            epoch_logs.append(row)
+            del learning_loader
+
+            if (ep+1) % LOG_MEMORY_EVERY == 0 or ep == 0 or ep == LEARNING_EPOCHS-1:
+                mem = memory_snapshot()
+                mem_text = " | " + ", ".join(f"{k}={v:.2f}GB" for k,v in mem.items()) if mem else ""
+                fam_text = (f" | RFAM_KD={row.get('loss_fam_kd',0.0):.4f}"
+                            f" | RFAM_margin={row.get('loss_fam_margin',0.0):.4f}"
+                            f" | KD_active={row.get('fam_kd_active_fraction',0.0):.2f}"
+                            f" | teacher_correct={row.get('fam_teacher_correct_replay_rate',0.0):.2f}"
+                            f" | risk={row.get('fam_risk_mean',0.0):.4f}") if (FAM_ENABLED and task_id > 0 and len(memory_items)) else ""
+                print(f"{dataset_name} | {fraction:.0%} | seed={seed} | task {task_id+1}/{n_tasks} | learn {ep+1}/{LEARNING_EPOCHS} | loss={row.get('loss',row.get('loss_cls',0)):.4f}{fam_text}{mem_text}")
+
+            if SAVE_TASK_CHECKPOINTS and (((ep+1) % CHECKPOINT_EVERY == 0) or (ep+1 == LEARNING_EPOCHS)):
+                active["epoch_completed"] = ep+1
+                active["epoch_logs"] = epoch_logs
+                if FAM_ENABLED and task_id > 0 and len(memory_items):
+                    active["fam_risk_scores"] = np.asarray(fam_risk_scores, dtype=np.float32).tolist()
+                    active["fam_risk_summary"] = fam_risk_summary
+                active["optimizer_state_dict"] = optimizer.state_dict()
+                active["scheduler_state_dict"] = scheduler.state_dict()
+                save_checkpoint(cp, {
+                    "completed_tasks": completed_tasks, "active_task": active, "config_signature": run_signature, "elapsed_seconds": elapsed_before_resume + (time.time()-run_start),
+                    "model_state_dict": net.state_dict(), "memory_items": memory_items,
+                    "memory_labels": memory_labels, "fam_teacher_probs": fam_teacher_probs,
+                    "fam_teacher_known_counts": fam_teacher_known_counts,
+                    "fam_teacher_margins": fam_teacher_margins,
+                "fam_teacher_correct": fam_teacher_correct,
+                "fam_teacher_confidence": fam_teacher_confidence,
+                "fam_records": fam_records,
+                    "task_matrix": task_matrix,
+                    "overall_curve": overall_curve, "selected_records": selected_records,
+                    "ccmc_records": ccmc_records, "task_loss_records": task_loss_records,
+                    "final_confusion": final_confusion, "class_order": class_order
+                })
+
+            if DEVICE.type == "cuda" and (ep+1) % CHECKPOINT_EVERY == 0:
+                torch.cuda.empty_cache()
+            if (ep+1) % CHECKPOINT_EVERY == 0:
+                gc.collect()
+
+        gamma = net.weight_align(increment) if task_id > 0 else 1.0
+        del learning_ds, optimizer, scheduler
+        gc.collect()
+        if DEVICE.type == "cuda": torch.cuda.empty_cache()
+
+        total_acc, task_acc, per_class, conf = evaluate_after_task(
+            net, test_items_all, test_orig_all, class_to_inc, class_order,
+            task_id, increment, image_size, eval_tf
+        )
+        row_matrix = [None] * n_tasks
+        for j, value in enumerate(task_acc):
+            row_matrix[j] = float(value)
+        task_matrix.append(row_matrix)
+        overall_curve.append(float(total_acc))
+        final_confusion = conf
+        task_loss_records.append({
+            "task": task_id+1, "warmup_loss": warm_losses,
+            "learning_epochs": epoch_logs, "weight_alignment_gamma": gamma,
+            "overall_accuracy": total_acc, "task_accuracy": task_acc,
+            "per_class_accuracy": per_class
+        })
+
+        (memory_items, memory_labels, fam_teacher_probs, fam_teacher_known_counts,
+         fam_teacher_margins, fam_teacher_correct, fam_teacher_confidence) = update_memory(
+            net, train_eval, np.arange(len(train_eval)), selected, current_class_ids,
+            memory_items, memory_labels, fam_teacher_probs, fam_teacher_known_counts,
+            fam_teacher_margins, fam_teacher_correct, fam_teacher_confidence,
+            dataset_name, known_classes=total
+        )
+        if FAM_ENABLED:
+            task_loss_records[-1]["fam_memory_items"] = int(len(fam_teacher_probs))
+            task_loss_records[-1]["fam_teacher_horizon_max"] = int(max(fam_teacher_known_counts) if fam_teacher_known_counts else 0)
+            task_loss_records[-1]["fam_teacher_correct_rate"] = float(np.mean(fam_teacher_correct)) if fam_teacher_correct else 0.0
+            task_loss_records[-1]["fam_teacher_confidence_mean"] = float(np.mean(fam_teacher_confidence)) if fam_teacher_confidence else 0.0
+            task_loss_records[-1]["fam_teacher_reliability_by_class"] = {
+                str(int(c)): {
+                    "correct_rate": float(np.mean(np.asarray(fam_teacher_correct, dtype=np.float32)[memory_labels == c])),
+                    "confidence_mean": float(np.mean(np.asarray(fam_teacher_confidence, dtype=np.float32)[memory_labels == c]))
+                } for c in np.unique(memory_labels)
+            }
+
+        print(f"[TASK COMPLETE] {dataset_name} {fraction:.0%} seed={seed} task={task_id+1}/{n_tasks} | overall={total_acc:.2f}% | task-wise={np.round(task_acc,2)} | memory={len(memory_labels)} | selected={len(selected)} | CCMC swaps={ccmc_stats.get('swaps',0)} | elapsed={time.time()-t0:.1f}s")
+
+        completed_tasks = task_id + 1
+        active = None
+        if SAVE_TASK_CHECKPOINTS:
+            save_checkpoint(cp, {
+                "completed_tasks": completed_tasks, "active_task": None, "config_signature": run_signature, "elapsed_seconds": elapsed_before_resume + (time.time()-run_start),
+                "model_state_dict": net.state_dict(), "memory_items": memory_items,
+                "memory_labels": memory_labels, "fam_teacher_probs": fam_teacher_probs,
+                "fam_teacher_known_counts": fam_teacher_known_counts,
+                "fam_teacher_margins": fam_teacher_margins,
+                "fam_teacher_correct": fam_teacher_correct,
+                "fam_teacher_confidence": fam_teacher_confidence,
+                "fam_records": fam_records,
+                "task_matrix": task_matrix,
+                "overall_curve": overall_curve, "selected_records": selected_records,
+                "ccmc_records": ccmc_records, "task_loss_records": task_loss_records,
+                "final_confusion": final_confusion, "class_order": class_order
+            })
+
+        del train_aug, train_eval, current_items, task_labels
+        gc.collect()
+        if DEVICE.type == "cuda": torch.cuda.empty_cache()
+        task_id += 1
+
+    final_row = task_matrix[-1]
+    paper_acc = float(np.nanmean(np.asarray(final_row, dtype=float)))
+    forgetting, bwt = compute_forgetting_bwt(task_matrix)
+    mean_session_acc = float(np.mean(overall_curve))
+    final_result = {
+        "method": ("CCMC-RFAM-DER" if FAM_ENABLED else "CCMC-DER-RFAM-disabled"),
+        "dataset": dataset_name, "fraction": float(fraction), "seed": int(seed),
+        "code_version": CODE_VERSION, "config_signature": run_signature, "backbone": "Coreset-CL ResNet18 from scratch",
+        "n_tasks": int(n_tasks), "increment": int(increment),
+        "class_order": list(map(int, class_order)), "epochs_per_task": int(TOTAL_EPOCHS_PER_TASK),
+        "warmup_epochs": int(WARMUP_EPOCHS), "learning_epochs": int(LEARNING_EPOCHS),
+        "selector": "class-balanced entropy uncertainty (train-transform scoring)",
+        "selector_feature_view": "randomized training transform",
+        "ccmc_feature_view": "deterministic evaluation transform",
+        "ccmc_enabled": bool(CCMC_ENABLED), "ccmc_replacement_ratio": float(CCMC_REPLACEMENT_RATIO),
+        "ccmc_max_swaps_per_class": int(CCMC_MAX_SWAPS_PER_CLASS),
+        "ccmc_feature_dims": int(CCMC_FEATURE_DIMS),
+        "fam_enabled": bool(FAM_ENABLED), "fam_kd_weight": float(FAM_KD_WEIGHT),
+        "fam_margin_weight": float(FAM_MARGIN_WEIGHT), "fam_temperature": float(FAM_TEMPERATURE),
+        "fam_replay_policy": FAM_REPLAY_POLICY,
+        "fam_replay_uniform_ratio": float(FAM_REPLAY_UNIFORM_RATIO),
+        "fam_reliability_gate": bool(FAM_RELIABILITY_GATE),
+        "fam_teacher_correct_rate_final_memory": float(np.mean(fam_teacher_correct)) if fam_teacher_correct else 0.0,
+        "fam_teacher_confidence_mean_final_memory": float(np.mean(fam_teacher_confidence)) if fam_teacher_confidence else 0.0,
+        "fam_divergence": str(FAM_DIVERGENCE), "fam_risk_refresh_every": int(FAM_RISK_REFRESH_EVERY),
+        "fam_risk_weights": [float(FAM_RISK_DIVERGENCE_WEIGHT), float(FAM_RISK_MARGIN_WEIGHT), float(FAM_RISK_ERROR_WEIGHT)],
+        "fam_memory_count": int(len(fam_teacher_probs)), "fam_records": fam_records,
+        "memory_per_class": int(MEMORY_PER_CLASS[dataset_name]),
+        "memory_source": "selected coreset (released repository protocol)" if MEMORY_SOURCE_IS_SELECTED_CORESET else "full current-task data (paper Appendix A.4 protocol)",
+        "paper_average_accuracy_final_mean_task": paper_acc,
+        "final_global_accuracy": float(overall_curve[-1]),
+        "mean_accuracy_over_sessions": mean_session_acc,
+        "average_forgetting": forgetting, "backward_transfer": bwt,
+        "overall_accuracy_curve": overall_curve, "task_accuracy_matrix": task_matrix,
+        "selected_records": selected_records, "ccmc_records": ccmc_records,
+        "fam_records": fam_records, "task_loss_records": task_loss_records,
+        "final_per_class_accuracy": task_loss_records[-1]["per_class_accuracy"],
+        "final_confusion_matrix": final_confusion,
+        "training_wall_seconds": float(elapsed_before_resume + time.time()-run_start),
+        "completed_tasks": n_tasks
+    }
+    tag = f"{int(round(fraction*100)):02d}pct_seed{seed}"
+    out_json = Path(OUTPUT_DIR)/"runs"/dataset_name/f"{tag}.json"
+    save_json(out_json, final_result)
+    try:
+        save_tsne_diagnostic(net, test_items_all, test_orig_all, class_to_inc, class_order,
+                             n_classes, image_size, eval_tf, dataset_name, fraction, seed)
+    except Exception as exc:
+        print(f"[t-SNE WARNING] Training result is complete; diagnostic skipped: {type(exc).__name__}: {exc}")
+    if SAVE_TASK_CHECKPOINTS and KEEP_COMPLETED_MODEL_CHECKPOINTS:
+        save_checkpoint(cp, {
+            "completed_tasks": n_tasks, "active_task": None, "config_signature": run_signature, "elapsed_seconds": elapsed_before_resume + (time.time()-run_start),
+            "model_state_dict": net.state_dict(), "memory_items": memory_items,
+            "memory_labels": memory_labels, "fam_teacher_probs": fam_teacher_probs,
+            "fam_teacher_known_counts": fam_teacher_known_counts,
+            "fam_teacher_margins": fam_teacher_margins,
+                "fam_teacher_correct": fam_teacher_correct,
+                "fam_teacher_confidence": fam_teacher_confidence,
+                "fam_records": fam_records,
+            "task_matrix": task_matrix,
+            "overall_curve": overall_curve, "selected_records": selected_records,
+            "ccmc_records": ccmc_records, "task_loss_records": task_loss_records,
+            "final_confusion": final_confusion, "class_order": class_order
+        })
+    elif cp.exists():
+        cp.unlink()
+    print(f"[RUN COMPLETE] {dataset_name} {fraction:.0%} seed={seed} | final mean task ACC={paper_acc:.2f}% | final global={overall_curve[-1]:.2f}% | forgetting={forgetting:.2f} | wall={final_result['training_wall_seconds']/3600:.2f} h")
+    del net
+    gc.collect()
+    if DEVICE.type == "cuda": torch.cuda.empty_cache()
+    return final_result
+
+
+# ----------------------- RESULT TABLES AND FIGURES --------------------------
+def paper_reference_rows():
+    rows=[]
+    for ds,vals in PAPER_DER_REFERENCE.items():
+        full_m,full_s=vals["full"]
+        rows.append({"dataset":ds,"setting":"scratch_ResNet18","selector":"Full data","fraction":1.0,"paper_mean":full_m,"paper_std":full_s,"source_table":"Table 1/2/3"})
+        for selector in ["Random","Herding","Uncertainty","Forgetting","GraphCut"]:
+            for frac,(m,s) in zip(FRACTIONS,vals[selector]):
+                rows.append({"dataset":ds,"setting":"scratch_ResNet18","selector":selector,"fraction":frac,"paper_mean":m,"paper_std":s,"source_table":"Table 1/2/3"})
+    return rows
+
+def load_run_jsons():
+    rows=[]; payloads=[]
+    root=Path(OUTPUT_DIR)/"runs"
+    if not root.exists(): return rows,payloads
+    for fp in sorted(root.rglob("*.json")):
+        try:
+            with open(fp) as f: x=json.load(f)
+            if x.get("method") in {"CCMC-RFAM-DER", "CCMC-DER-FAM-disabled"}:
+                rows.append({
+                    "dataset":x["dataset"],"fraction":x["fraction"],"seed":x["seed"],
+                    "method":x.get("method"),"paper_average_accuracy_final_mean_task":x["paper_average_accuracy_final_mean_task"],
+                    "final_global_accuracy":x["final_global_accuracy"],
+                    "mean_accuracy_over_sessions":x["mean_accuracy_over_sessions"],
+                    "average_forgetting":x["average_forgetting"],"backward_transfer":x["backward_transfer"],
+                    "training_wall_seconds":x["training_wall_seconds"],
+                    "ccmc_total_swaps":sum(r.get("swaps",0) for r in x.get("ccmc_records",[])),
+                    "ccmc_mean_objective_gain":float(np.mean([r.get("gain",0) for r in x.get("ccmc_records",[])])) if x.get("ccmc_records") else 0.0,
+                    "fam_enabled": bool(x.get("fam_enabled", False)),
+                    "fam_memory_count": int(x.get("fam_memory_count", 0)),
+                    "fam_mean_risk": float(np.mean([r.get("mean_risk", 0.0) for r in x.get("fam_records", [])])) if x.get("fam_records") else 0.0,
+                })
+                payloads.append(x)
+        except Exception as e:
+            print(f"[WARN] Could not read {fp}: {e}")
+    return rows,payloads
+
+def export_reference_csvs():
+    ref=pd.DataFrame(paper_reference_rows())
+    ref.to_csv(Path(OUTPUT_DIR)/"paper_der_reference_tables_1_to_3.csv",index=False)
+    warm=[]
+    for ds,selectors in PAPER_WARMUP_REFERENCE.items():
+        for sel,vals in selectors.items():
+            for frac,val in zip(PAPER_WARMUP_FRACTIONS,vals):
+                warm.append({"dataset":ds,"selector":sel,"warmup_fraction":frac,"paper_accuracy":val,"source":"Paper Table 5; reference only"})
+    pd.DataFrame(warm).to_csv(Path(OUTPUT_DIR)/"paper_der_warmup_reference_table5.csv",index=False)
+    pre=[]
+    for setting,vals in PAPER_PRETRAINED_REFERENCE.items():
+        m,s=vals["full"]
+        pre.append({"setting":setting,"selector":"Full data","fraction":1.0,"paper_mean":m,"paper_std":s})
+        for sel in ["Random","Herding","Uncertainty","Forgetting","GraphCut"]:
+            for frac,(m,s) in zip(FRACTIONS,vals[sel]):
+                pre.append({"setting":setting,"selector":sel,"fraction":frac,"paper_mean":m,"paper_std":s})
+    pd.DataFrame(pre).to_csv(Path(OUTPUT_DIR)/"paper_pretrained_der_reference_only.csv",index=False)
+    return ref
+
+def make_all_outputs():
+    ref=export_reference_csvs()
+    run_rows,payloads=load_run_jsons()
+    if not run_rows:
+        print("No completed CCMC-RFAM-DER runs found yet. Paper reference CSVs are ready.")
+        return
+    results=pd.DataFrame(run_rows)
+    results.to_csv(Path(OUTPUT_DIR)/"ccmc_rfam_der_v4_1_measured_results_all_runs.csv",index=False)
+    summary=results.groupby(["dataset","fraction"]).agg(
+        n_seeds=("seed","nunique"),
+        ACC_mean=("paper_average_accuracy_final_mean_task","mean"),
+        ACC_std=("paper_average_accuracy_final_mean_task","std"),
+        final_global_mean=("final_global_accuracy","mean"),
+        final_global_std=("final_global_accuracy","std"),
+        forgetting_mean=("average_forgetting","mean"),
+        BWT_mean=("backward_transfer","mean"),
+        runtime_hours_mean=("training_wall_seconds",lambda s:float(np.mean(s))/3600),
+        ccmc_swaps_mean=("ccmc_total_swaps","mean"),
+        ccmc_objective_gain_mean=("ccmc_mean_objective_gain","mean"),
+        fam_mean_risk=("fam_mean_risk","mean"),
+        fam_memory_count=("fam_memory_count","mean"),
+    ).reset_index()
+    summary.to_csv(Path(OUTPUT_DIR)/"ccmc_rfam_der_v4_1_summary_mean_std.csv",index=False)
+
+    # Honest comparison: our only selector is entropy uncertainty + CCMC.
+    uref=ref[ref.selector=="Uncertainty"][["dataset","fraction","paper_mean","paper_std"]].rename(columns={"paper_mean":"paper_DER_uncertainty_mean","paper_std":"paper_DER_uncertainty_std"})
+    comp=summary.merge(uref,on=["dataset","fraction"],how="left")
+    comp["CCMC_RFAM_minus_paper_DER_uncertainty_pp"]=comp["ACC_mean"]-comp["paper_DER_uncertainty_mean"]
+    comp.to_csv(Path(OUTPUT_DIR)/"ccmc_rfam_vs_paper_der_uncertainty.csv",index=False)
+
+    # Detailed task matrices, per-run curves, selected fractions and calibration diagnostics.
+    detail=[]; curve=[]; selected=[]; ccmc=[]; classrows=[]
+    for p in payloads:
+        for i,row in enumerate(p["task_accuracy_matrix"]):
+            for j,val in enumerate(row):
+                if val is not None:
+                    detail.append({"dataset":p["dataset"],"fraction":p["fraction"],"seed":p["seed"],"after_session":i+1,"evaluated_task":j+1,"accuracy":val})
+        for i,val in enumerate(p["overall_accuracy_curve"]):
+            curve.append({"dataset":p["dataset"],"fraction":p["fraction"],"seed":p["seed"],"session":i+1,"overall_accuracy":val})
+        for r in p.get("selected_records",[]):
+            selected.append({"dataset":p["dataset"],"fraction":p["fraction"],"seed":p["seed"],**r})
+        for r in p.get("ccmc_records",[]):
+            ccmc.append({"dataset":p["dataset"],"fraction":p["fraction"],"seed":p["seed"],**r})
+        for c,v in p.get("final_per_class_accuracy",{}).items():
+            classrows.append({"dataset":p["dataset"],"fraction":p["fraction"],"seed":p["seed"],"class_id":int(c),"accuracy":v})
+    pd.DataFrame(detail).to_csv(Path(OUTPUT_DIR)/"ccmc_rfam_task_retention_long.csv",index=False)
+    pd.DataFrame(curve).to_csv(Path(OUTPUT_DIR)/"ccmc_rfam_incremental_accuracy_curves.csv",index=False)
+    pd.DataFrame(selected).to_csv(Path(OUTPUT_DIR)/"ccmc_rfam_selected_sample_counts.csv",index=False)
+    pd.DataFrame(ccmc).to_csv(Path(OUTPUT_DIR)/"ccmc_rfam_calibration_diagnostics.csv",index=False)
+    pd.DataFrame(classrows).to_csv(Path(OUTPUT_DIR)/"ccmc_rfam_final_per_class_accuracy.csv",index=False)
+    fam_detail=[]
+    fam_loss_detail=[]
+    fam_memory_growth=[]
+    for p in payloads:
+        for r in p.get("fam_records", []):
+            fam_detail.append({"dataset":p["dataset"],"fraction":p["fraction"],"seed":p["seed"],**r})
+        for task_row in p.get("task_loss_records", []):
+            fam_memory_growth.append({
+                "dataset":p["dataset"],"fraction":p["fraction"],"seed":p["seed"],
+                "task":task_row.get("task"),"memory_items":task_row.get("fam_memory_items",0),
+                "teacher_horizon_max":task_row.get("fam_teacher_horizon_max",0),
+            })
+            for ep_row in task_row.get("learning_epochs", []):
+                fam_loss_detail.append({
+                    "dataset":p["dataset"],"fraction":p["fraction"],"seed":p["seed"],
+                    "task":task_row.get("task"),**ep_row
+                })
+    fam_df=pd.DataFrame(fam_detail)
+    pd.DataFrame(fam_loss_detail).to_csv(Path(OUTPUT_DIR)/"fam_training_diagnostics.csv",index=False)
+    pd.DataFrame(fam_memory_growth).to_csv(Path(OUTPUT_DIR)/"fam_memory_growth.csv",index=False)
+    fam_df.to_csv(Path(OUTPUT_DIR)/"fam_forgetting_risk_diagnostics.csv",index=False)
+    if len(fam_df):
+        for ds in sorted(fam_df.dataset.unique()):
+            fig,ax=plt.subplots(figsize=(8.5,4.5))
+            sub=fam_df[fam_df.dataset==ds]
+            grp=sub.groupby(["fraction","task"])["mean_risk"].mean().reset_index()
+            for frac,g in grp.groupby("fraction"):
+                ax.plot(g.task,g.mean_risk,marker="o",label=f"{frac:.0%} coreset")
+            ax.set(title=f"{ds}: RFAM memory drift risk by task (measured)",xlabel="Current task",ylabel="Mean predictive-memory risk")
+            ax.grid(alpha=.25); ax.legend(); fig.tight_layout()
+            fig.savefig(Path(OUTPUT_DIR)/f"{ds}_fam_risk_by_task.png",dpi=PLOT_DPI); plt.close(fig)
+
+    # Figure 1: paper DER selector reference curves + our measured CCMC-RFAM-DER.
+    for ds in sorted(results.dataset.unique()):
+        fig,ax=plt.subplots(figsize=(9,5.5))
+        dsref=ref[ref.dataset==ds]
+        for sel in ["Random","Herding","Uncertainty","Forgetting","GraphCut"]:
+            q=dsref[dsref.selector==sel].sort_values("fraction")
+            ax.errorbar(q.fraction*100,q.paper_mean,yerr=q.paper_std,marker="o",capsize=3,linewidth=1.4,label=f"Paper DER - {sel}")
+        q=dsref[dsref.selector=="Full data"]
+        if len(q): ax.axhline(float(q.paper_mean.iloc[0]),linestyle="--",linewidth=1.5,label="Paper DER - full data")
+        ours=summary[summary.dataset==ds].sort_values("fraction")
+        ax.errorbar(ours.fraction*100,ours.ACC_mean,yerr=ours.ACC_std.fillna(0),marker="D",capsize=4,linewidth=2.4,label="Ours: CCMC-RFAM-DER")
+        ax.set(title=f"{ds}: paper DER references vs. measured CCMC-RFAM-DER",xlabel="Coreset fraction (%)",ylabel="Final mean task accuracy (%)")
+        ax.grid(alpha=.25); ax.legend(fontsize=8,ncol=2); fig.tight_layout()
+        fig.savefig(Path(OUTPUT_DIR)/f"{ds}_accuracy_vs_fraction.png",dpi=PLOT_DPI); plt.close(fig)
+
+        # Figure 2: CCMC minus paper DER uncertainty at matching fraction.
+        c=comp[comp.dataset==ds].sort_values("fraction")
+        if len(c):
+            fig,ax=plt.subplots(figsize=(7.5,4.5))
+            ax.bar(c.fraction*100,c["CCMC_RFAM_minus_paper_DER_uncertainty_pp"],width=7)
+            ax.axhline(0,color="black",linewidth=1)
+            ax.set(title=f"{ds}: CCMC-RFAM-DER minus published DER-Uncertainty",xlabel="Coreset fraction (%)",ylabel="Accuracy difference (percentage points)")
+            ax.grid(axis="y",alpha=.25); fig.tight_layout()
+            fig.savefig(Path(OUTPUT_DIR)/f"{ds}_delta_vs_paper_uncertainty.png",dpi=PLOT_DPI); plt.close(fig)
+
+        # Figure 3: task-retention matrix averaged over completed runs at this dataset/fraction.
+        for frac in sorted(results[results.dataset==ds].fraction.unique()):
+            mats=[]
+            for p in payloads:
+                if p["dataset"]==ds and abs(p["fraction"]-frac)<1e-9:
+                    a=np.asarray([[np.nan if v is None else v for v in row] for row in p["task_accuracy_matrix"]],dtype=float)
+                    mats.append(a)
+            if mats:
+                stack=np.stack(mats,axis=0)
+                valid = np.isfinite(stack)
+                counts = valid.sum(axis=0)
+                sums = np.where(valid, stack, 0.0).sum(axis=0)
+                mean = np.divide(sums, counts, out=np.full_like(sums, np.nan, dtype=float), where=counts>0)
+                fig,ax=plt.subplots(figsize=(8,6))
+                sns.heatmap(mean,annot=True,fmt=".1f",cmap="Blues",vmin=0,vmax=100,
+                            xticklabels=[f"T{i+1}" for i in range(mean.shape[1])],
+                            yticklabels=[f"After T{i+1}" for i in range(mean.shape[0])],ax=ax)
+                ax.set(title=f"{ds}: CCMC-RFAM-DER task retention ({frac:.0%} coreset)",xlabel="Evaluation task",ylabel="Learning session")
+                fig.tight_layout(); fig.savefig(Path(OUTPUT_DIR)/f"{ds}_{int(frac*100)}pct_task_retention_heatmap.png",dpi=PLOT_DPI); plt.close(fig)
+
+        # Figure 4: real runtime vs measured final task-average accuracy.
+        fig,ax=plt.subplots(figsize=(7.5,5))
+        q=summary[summary.dataset==ds]
+        ax.scatter(q.runtime_hours_mean,q.ACC_mean,s=65)
+        for _,r in q.iterrows(): ax.annotate(f"{r.fraction:.0%}",(r.runtime_hours_mean,r.ACC_mean),xytext=(4,4),textcoords="offset points",fontsize=8)
+        ax.set(title=f"{ds}: measured CCMC-RFAM-DER accuracy/runtime",xlabel="Measured wall-clock time (hours)",ylabel="Final mean task accuracy (%)")
+        ax.grid(alpha=.25); fig.tight_layout(); fig.savefig(Path(OUTPUT_DIR)/f"{ds}_runtime_accuracy.png",dpi=PLOT_DPI); plt.close(fig)
+
+        # Figure 5: incremental global accuracy curves, averaged across seeds.
+        fig,ax=plt.subplots(figsize=(7.5,4.8))
+        for frac in sorted(results[results.dataset==ds].fraction.unique()):
+            pp=[p for p in payloads if p["dataset"]==ds and abs(p["fraction"]-frac)<1e-9]
+            if not pp: continue
+            maxlen=min(len(p["overall_accuracy_curve"]) for p in pp)
+            arr=np.asarray([p["overall_accuracy_curve"][:maxlen] for p in pp],dtype=float)
+            ax.plot(np.arange(1,maxlen+1),arr.mean(0),marker="o",label=f"{frac:.0%}")
+            if len(pp)>1: ax.fill_between(np.arange(1,maxlen+1),arr.mean(0)-arr.std(0),arr.mean(0)+arr.std(0),alpha=.12)
+        ax.set(title=f"{ds}: CCMC-RFAM-DER incremental accuracy",xlabel="Learning session",ylabel="Overall accuracy on seen classes (%)")
+        ax.grid(alpha=.25); ax.legend(title="Coreset"); fig.tight_layout()
+        fig.savefig(Path(OUTPUT_DIR)/f"{ds}_incremental_accuracy.png",dpi=PLOT_DPI); plt.close(fig)
+
+        # Figure 6: calibration objective before/after CCMC.
+        d=pd.DataFrame(ccmc)
+        d=d[d.dataset==ds] if len(d) else d
+        if len(d):
+            fig,ax=plt.subplots(figsize=(7.5,4.5))
+            g=d.groupby("fraction")[["pre_objective","post_objective"]].mean()
+            x=np.arange(len(g)); w=.36
+            ax.bar(x-w/2,g.pre_objective,w,label="Before CCMC")
+            ax.bar(x+w/2,g.post_objective,w,label="After CCMC")
+            ax.set_xticks(x,[f"{v:.0%}" for v in g.index]); ax.set(title=f"{ds}: class-conditional moment mismatch",xlabel="Coreset fraction",ylabel="Mean normalized moment objective")
+            ax.legend(); ax.grid(axis="y",alpha=.25); fig.tight_layout()
+            fig.savefig(Path(OUTPUT_DIR)/f"{ds}_ccmc_objective.png",dpi=PLOT_DPI); plt.close(fig)
+
+        # Figure 7: per-class accuracy for highest-fraction run (diagnostic only).
+        sub=pd.DataFrame(classrows)
+        if len(sub):
+            sub=sub[sub.dataset==ds]
+            fmax=sub.fraction.max(); sub=sub[sub.fraction==fmax]
+            if len(sub):
+                g=sub.groupby("class_id").accuracy.mean()
+                fig,ax=plt.subplots(figsize=(10,4))
+                ax.bar(g.index.astype(str),g.values)
+                ax.set(title=f"{ds}: final class-wise accuracy (CCMC-RFAM-DER, {fmax:.0%})",xlabel="Incremental class ID",ylabel="Accuracy (%)")
+                ax.tick_params(axis="x",labelrotation=90); ax.grid(axis="y",alpha=.2); fig.tight_layout()
+                fig.savefig(Path(OUTPUT_DIR)/f"{ds}_final_class_accuracy.png",dpi=PLOT_DPI); plt.close(fig)
+
+        # Final confusion matrices: one representative seed per fraction. Task IDs
+        # are incremental IDs; class ordering differs across seeds by design.
+        for frac in sorted(results[results.dataset==ds].fraction.unique()):
+            candidates=[p for p in payloads if p["dataset"]==ds and abs(p["fraction"]-frac)<1e-9]
+            if not candidates: continue
+            representative=min(candidates,key=lambda z:int(z["seed"]))
+            cm=np.asarray(representative.get("final_confusion_matrix",[]),dtype=float)
+            if cm.size==0: continue
+            fig,ax=plt.subplots(figsize=(8,7) if cm.shape[0]<=20 else (12,10))
+            sns.heatmap(cm, cmap="Blues", ax=ax, cbar=True,
+                        xticklabels=(list(range(cm.shape[0])) if cm.shape[0]<=20 else False),
+                        yticklabels=(list(range(cm.shape[0])) if cm.shape[0]<=20 else False))
+            ax.set(title=f"{ds}: final CCMC-RFAM-DER confusion matrix ({frac:.0%}, seed {representative['seed']})",
+                   xlabel="Predicted incremental class",ylabel="True incremental class")
+            fig.tight_layout(); fig.savefig(Path(OUTPUT_DIR)/f"{ds}_{int(frac*100)}pct_final_confusion.png",dpi=PLOT_DPI); plt.close(fig)
+
+    # Reference-only paper selector heatmaps and Table-5 warm-up heatmaps.
+    for ds in PAPER_DER_REFERENCE:
+        sub=ref[(ref.dataset==ds)&(ref.selector!="Full data")]
+        piv=sub.pivot(index="selector",columns="fraction",values="paper_mean")
+        fig,ax=plt.subplots(figsize=(8,4.5))
+        sns.heatmap(piv,annot=True,fmt=".1f",cmap="YlGnBu",ax=ax)
+        ax.set(title=f"{ds}: paper DER selector results (reference only)",xlabel="Coreset fraction",ylabel="Published selector")
+        fig.tight_layout(); fig.savefig(Path(OUTPUT_DIR)/f"{ds}_paper_der_reference_heatmap.png",dpi=PLOT_DPI); plt.close(fig)
+    for ds,selectors in PAPER_WARMUP_REFERENCE.items():
+        fig,ax=plt.subplots(figsize=(8,4.5))
+        for sel,vals in selectors.items(): ax.plot(np.asarray(PAPER_WARMUP_FRACTIONS)*100,vals,marker="o",label=sel)
+        ax.set(title=f"{ds}: paper DER warm-up ablation (Table 5; reference only)",xlabel="Warm-up fraction (%)",ylabel="Final accuracy (%)")
+        ax.grid(alpha=.25); ax.legend(); fig.tight_layout()
+        fig.savefig(Path(OUTPUT_DIR)/f"{ds}_paper_warmup_ablation_reference.png",dpi=PLOT_DPI); plt.close(fig)
+
+    # Reference-only pretrained DER uncertainty curves (paper Tables 4, 6, 7).
+    pre = pd.DataFrame([{
+        "setting": setting, "fraction": frac, "paper_mean": pair[0], "paper_std": pair[1]
+    } for setting, vals in PAPER_PRETRAINED_REFERENCE.items()
+      for frac, pair in zip(FRACTIONS, vals["Uncertainty"])])
+    if len(pre):
+        fig, ax = plt.subplots(figsize=(8.5, 5.0))
+        for setting, grp in pre.groupby("setting"):
+            ax.errorbar(grp.fraction*100, grp.paper_mean, yerr=grp.paper_std,
+                        marker="o", capsize=3, label=setting.replace("_", " "))
+        ax.set(title="Published pretrained DER-Uncertainty references (reference only)",
+               xlabel="Coreset fraction (%)", ylabel="Final accuracy (%)")
+        ax.grid(alpha=.25); ax.legend(fontsize=8); fig.tight_layout()
+        fig.savefig(Path(OUTPUT_DIR)/"paper_pretrained_der_uncertainty_reference.png", dpi=PLOT_DPI)
+        plt.close(fig)
+
+    # Reproduction of DER-only paper diagnostics using values printed in Fig. 2/3.
+    paper_der20=np.array([[86,0,0,0,0],[54,91,0,0,0],[44,71,88,0,0],[44,69,62,84,0],[40,69,60,74,80]],dtype=float)
+    paper_der_full=np.array([[97,0,0,0,0],[39,99,0,0,0],[29,60,99,0,0],[29,46,57,98,0],[26,45,48,69,97]],dtype=float)
+    fig,axs=plt.subplots(1,2,figsize=(10,4.5))
+    sns.heatmap(paper_der20,annot=True,fmt=".0f",cmap="Blues",vmin=0,vmax=100,cbar=False,ax=axs[0])
+    axs[0].set_title("Paper DER + GraphCut (20%)")
+    sns.heatmap(paper_der_full,annot=True,fmt=".0f",cmap="Blues",vmin=0,vmax=100,cbar=True,ax=axs[1])
+    axs[1].set_title("Paper DER + full data")
+    for ax in axs: ax.set_xlabel("Evaluation task"); ax.set_ylabel("After learning task")
+    fig.suptitle("Paper Fig. 2: DER retention matrices (reference-only)")
+    fig.tight_layout(); fig.savefig(Path(OUTPUT_DIR)/"paper_fig2_der_retention_reference_only.png",dpi=PLOT_DPI); plt.close(fig)
+    fig,ax=plt.subplots(figsize=(7,4.5))
+    ax.plot([20,80,100],[11.68,10.71,10.67],marker="o",linewidth=2)
+    ax.set(title="Paper Fig. 3: reported inter-class distance (DER, Split-CIFAR10)",
+           xlabel="Training data fraction (%)",ylabel="Reported inter-class distance")
+    ax.grid(alpha=.25); fig.tight_layout()
+    fig.savefig(Path(OUTPUT_DIR)/"paper_fig3_interclass_distance_reference_only.png",dpi=PLOT_DPI); plt.close(fig)
+
+    # Paper-specific caveats in a text manifest to prevent cross-setting misuse.
+    manifest=(
+        "REFERENCE/COMPARISON NOTES\n"
+        "1) Paper Tables 1-3: DER from-scratch ResNet18; these are the primary matched reference values.\n"
+        "2) The only model trained here is CCMC-RFAM-DER. Paper references are hardcoded, never rerun.\n"
+        "3) Tables 4, 6 and 7 pretrained settings are exported separately; they are not direct comparisons to scratch runs.\n"
+        "4) Table 8 is MOS generative replay (ViT), not DER; it is not presented as a CCMC-RFAM-DER comparison. Fig. 5 concerns FOSTER and Fig. 6 LwF, so they are outside this DER-only run.\n"
+        "5) The paper does not provide the numerical wall-clock values underlying Fig. 4 in its main table; runtime plots here contain measured CCMC-RFAM-DER time only.\n"
+        "6) Default memory construction follows paper Appendix A.4 and uses the full current task.\n"
+        "   Set MEMORY_SOURCE_IS_SELECTED_CORESET=True to follow the released GitHub memory call; paper and repository differ here.\n"
+        "7) Selection warm-up uses replacement sampling and Nesterov SGD, consistent with EarlyTrain.\n"
+        "8) Entropy scores use training augmentations; CCMC moments use deterministic evaluation transforms.\n"
+        "9) The released uncertainty selector hardcodes a two-class balance range; this implementation generalizes balanced quotas to each task's actual class count (2 for CIFAR10, 10 for CIFAR100/ImageNet100).\n"
+        "10) RFAM stores immutable temperature-softened historical predictions, old-class margins, teacher correctness and confidence per exemplar.\n"
+        "11) Predictive distillation and margin preservation are enabled only when the stored teacher argmax matches the exemplar label; supervised DER losses remain active for all samples.\n"
+        "12) Replay preserves the v4 replay-slot count and allocates equal quotas by class; half of each class quota is uniform and half is risk-weighted.\n"
+        "13) Predictive-drift and margin components of risk are computed only for teacher-correct exemplars; current ground-truth error remains available for every exemplar.\n"
+        "14) RFAM diagnostics include per-class risk, current error, teacher-correctness/confidence, replay counts and replay frequencies.\n"
+        "15) Atomic checkpoints include RFAM targets/reliability metadata, risk weights, optimizer and scheduler states.\n"
+        "16) Accuracy differences are descriptive; paper means are not paired seed/task-order comparisons.\n"
+        "17) Results from CCMC-DER v3.1 and CCMC-FAM-DER v4 are not imported or pooled with this v4.1 experiment.\n"
+        "18) This v4.1 run is a new method configuration; evaluate matched seeds and keep the task order/protocol fixed.\n"
+    )
+    with open(Path(OUTPUT_DIR)/"comparison_notes.txt","w") as f: f.write(manifest)
+    print("\n[OUTPUTS WRITTEN]")
+    print(f"Folder: {OUTPUT_DIR}")
+    print("Key files: ccmc_rfam_der_v4_1_summary_mean_std.csv, ccmc_rfam_vs_paper_der_uncertainty.csv,")
+    print("           paper_der_reference_tables_1_to_3.csv, ccmc_rfam_task_retention_long.csv,")
+    print("           accuracy/runtime/retention/RFAM-risk/RFAM-loss/CCMC/t-SNE/confusion PNGs, run JSONs and checkpoints.")
+
+# ------------------------------ MAIN ----------------------------------------
+def main():
+    if RUN_PROFILE.lower() == "pilot":
+        fractions, seeds = PILOT_FRACTIONS, PILOT_SEEDS
+        datasets_to_run = ["cifar10"]
+    elif RUN_PROFILE.lower() == "paper":
+        fractions, seeds = PAPER_FRACTIONS, PAPER_SEEDS
+        datasets_to_run = DATASETS_TO_RUN
+    else:
+        raise ValueError("RUN_PROFILE must be 'pilot' or 'paper'.")
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if FAM_TEMPERATURE <= 0 or FAM_RISK_REFRESH_EVERY <= 0:
+        raise ValueError("FAM temperature and risk-refresh interval must be positive.")
+    if FAM_KD_WEIGHT < 0 or FAM_MARGIN_WEIGHT < 0:
+        raise ValueError("FAM loss weights must be non-negative.")
+    if FAM_DIVERGENCE.lower() not in {"js", "kl"}:
+        raise ValueError("FAM_DIVERGENCE must be 'js' or 'kl'.")
+    if not 0.0 <= FAM_REPLAY_UNIFORM_RATIO <= 1.0:
+        raise ValueError("FAM_REPLAY_UNIFORM_RATIO must be between 0 and 1.")
+    export_reference_csvs()
+    print("="*96)
+    print("CCMC-RFAM-DER v4.1 | one trained method | DER + CCMC + Reliability- and Forgetting-Aware Predictive Memory | memory-bounded | mid-task resume")
+    print(f"Device={DEVICE} | visible GPUs={N_GPUS} | DataParallel={USE_DATA_PARALLEL} | workers={NUM_WORKERS}")
+    print(f"Datasets={datasets_to_run} | fractions={fractions} | seeds={seeds}")
+    print(f"Epochs/task={TOTAL_EPOCHS_PER_TASK} (selection warm-up={WARMUP_EPOCHS}, learning={LEARNING_EPOCHS})")
+    print(f"Memory protocol={'GitHub subset memory' if MEMORY_SOURCE_IS_SELECTED_CORESET else 'paper Appendix A.4 full-task memory'}")
+    print(f"CCMC: enabled={CCMC_ENABLED}, swap ratio={CCMC_REPLACEMENT_RATIO}, feature coordinates={CCMC_FEATURE_DIMS}")
+    print(f"RFAM: enabled={FAM_ENABLED}, replay={FAM_REPLAY_POLICY}, uniform share={FAM_REPLAY_UNIFORM_RATIO:.0%}, reliable-teacher gate={FAM_RELIABILITY_GATE}")
+    print(f"RFAM losses: divergence={FAM_DIVERGENCE}, KD={FAM_KD_WEIGHT}, margin={FAM_MARGIN_WEIGHT}, T={FAM_TEMPERATURE}, risk refresh={FAM_RISK_REFRESH_EVERY} epochs")
+    print(f"Atomic checkpoint every {CHECKPOINT_EVERY} learning epochs: {OUTPUT_DIR}/checkpoints")
+    print("="*96)
+
+    dataset_status = []
+    for ds in datasets_to_run:
+        print(f"\n[DATASET LOAD] {ds}")
+        try:
+            raw = load_dataset_arrays(ds)
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            dataset_status.append({"dataset": ds, "status": "unavailable", "details": message})
+            print(f"[DATASET SKIPPED] {ds}: {message}")
+            continue
+        dataset_status.append({"dataset": ds, "status": "loaded", "details": ""})
+        print(f"[DATA] {ds}: train={len(raw[1]):,}, test={len(raw[3]):,}, classes={len(raw[4])}, image_size={raw[5]}")
+        for frac in fractions:
+            for seed in seeds:
+                tag = f"{int(round(frac*100)):02d}pct_seed{seed}"
+                out_json = Path(OUTPUT_DIR)/"runs"/ds/f"{tag}.json"
+                if out_json.exists():
+                    try:
+                        with open(out_json) as f: existing = json.load(f)
+                        expected_meta = {
+                            "train_count": int(len(raw[1])), "test_count": int(len(raw[3])),
+                            "num_classes": int(len(raw[4])), "image_size": int(raw[5]),
+                            "class_names_sha1": hashlib.sha1("\n".join(map(str, raw[4])).encode("utf-8")).hexdigest(),
+                        }
+                        if ds == "imagenet100":
+                            path_hash = hashlib.sha1()
+                            for sample_path in list(raw[0]) + list(raw[2]):
+                                path_hash.update(str(sample_path).encode("utf-8"))
+                                path_hash.update(b"\0")
+                            expected_meta["sample_paths_sha1"] = path_hash.hexdigest()
+                        expected_signature = experiment_signature(ds, frac, seed, expected_meta)
+                        if (existing.get("code_version") == CODE_VERSION
+                                and existing.get("config_signature") == expected_signature
+                                and existing.get("completed_tasks") == (len(raw[4]) // (2 if ds == "cifar10" else 10))):
+                            print(f"[SKIP COMPLETE] {ds} {frac:.0%} seed={seed}")
+                            if not KEEP_COMPLETED_MODEL_CHECKPOINTS:
+                                stale_cp = ckpt_path(ds, frac, seed)
+                                if stale_cp.exists(): stale_cp.unlink()
+                            continue
+                    except Exception:
+                        pass
+                run_one(ds, frac, seed, raw)
+                make_all_outputs()
+                gc.collect()
+                if DEVICE.type == "cuda": torch.cuda.empty_cache()
+        del raw
+        gc.collect()
+        if DEVICE.type == "cuda": torch.cuda.empty_cache()
+        print(f"[DATASET RELEASED] {ds}: host arrays released before loading next dataset")
+
+    pd.DataFrame(dataset_status).to_csv(Path(OUTPUT_DIR)/"dataset_availability.csv", index=False)
+    make_all_outputs()
+    print("\nAll requested configurations are complete, unavailable, resumed, or skipped.")
+    print(f"Artifacts: {OUTPUT_DIR}")
+
+main()
