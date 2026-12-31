@@ -1,7 +1,7 @@
 # ============================================================================
 # CCMC-RFAM-DER : Reliability- and Forgetting-Aware Predictive Memory
 # Single-cell Kaggle implementation based on the DER pathway in Coreset-CL.
-#
+
 # WHAT THIS TRAINS:
 #   One our method : DER + class-balanced uncertainty coreset + CCMC + reliability-gated FAM memory.
 #   It does NOT train Random/Herding/Uncertainty/Forgetting/GraphCut baselines,
